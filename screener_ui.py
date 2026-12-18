@@ -14,6 +14,7 @@ import streamlit as st
 import data
 import screener as sc
 
+BUILD = "2026-12-18.2"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",

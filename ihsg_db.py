@@ -20,6 +20,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+BUILD = "2026-12-18.2"
 TICKER = "^JKSE"
 TRADING_DAYS = 245  # approx. IDX trading days per year
 

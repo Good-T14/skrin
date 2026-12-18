@@ -17,6 +17,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would ot
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
 SNAP_VERSION = 2   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-18.2"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 

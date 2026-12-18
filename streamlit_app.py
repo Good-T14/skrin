@@ -5,6 +5,7 @@ Local:   streamlit run streamlit_app.py
 Cloud:   push this folder to GitHub -> share.streamlit.io -> main file: streamlit_app.py (or app.py)
 Offline test:  IHSG_DEMO=1 streamlit run streamlit_app.py
 """
+import importlib
 import json
 import os
 from pathlib import Path
@@ -13,16 +14,44 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components  # fallback for old Streamlit versions
 
+import ihsg_db
 import data
+import screener
 import screener_ui as sui
 
+BUILD = "2026-12-18.2"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"
-stretch = sui.stretch
+
+
+def _stale_files():
+    """Files of this app that do not belong to the same version as this script.
+    Streamlit Cloud applies a git push without restarting Python, so modules imported earlier can be
+    outdated in memory: reload them first. Whatever is still outdated then is outdated in the repo."""
+    stale = []
+    for mod in (ihsg_db, data, screener, sui):          # dependency order
+        if getattr(mod, "BUILD", None) != BUILD:
+            importlib.reload(mod)
+        if getattr(mod, "BUILD", None) != BUILD:
+            stale.append(Path(mod.__file__).name)
+    try:
+        if f"BUILD:{BUILD}" not in (HERE / "index.html").read_text(encoding="utf-8"):
+            stale.append("index.html")
+    except OSError:
+        stale.append("index.html")
+    return stale
+
+
+_stale = _stale_files()
 
 st.set_page_config(page_title="IHSG Chart & Screener", page_icon="📈", layout="wide",
                    initial_sidebar_state="collapsed")
+if _stale:
+    st.error("Some files in your repository are from an older version of the app: **" + ", ".join(_stale) + "**. "
+             "Copy them from the latest zip, commit, then reboot the app (Manage app → Reboot).")
+    st.stop()
+stretch = sui.stretch
 st.markdown(
     "<style>.block-container{padding:3.2rem 0.8rem 0 0.8rem !important}footer{visibility:hidden}"
     "div[data-testid=stSegmentedControl] button{padding:0.35rem 1.1rem}</style>", unsafe_allow_html=True)
