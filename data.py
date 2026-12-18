@@ -268,3 +268,9 @@ def import_codes(db, df):
     if not items:
         raise ValueError("The file has no usable stock codes.")
     return _add_stocks(db, items)
+
+
+def starter_codes():
+    """The ~150 well-known, liquid stocks of the bundled list (used for the fast first scan)."""
+    df = pd.read_csv(HERE / "idx_stocks.csv")
+    return [norm(c) for c in df["code"]]

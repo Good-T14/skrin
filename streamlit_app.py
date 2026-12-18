@@ -31,8 +31,9 @@ st.markdown(
 sui.init_state()
 # Streamlit forgets widgets that are not drawn in a run; re-assigning keeps the screener
 # filters alive while you look at a chart.
-for _k in sui.FILTER_KEYS + ["scan_scope", "scan_codes", "preset"]:
-    st.session_state[_k] = st.session_state[_k]
+for _k in sui.KEEP_KEYS:
+    if _k in st.session_state:
+        st.session_state[_k] = st.session_state[_k]
 
 
 # ------------------------------------------------------------ cached helpers

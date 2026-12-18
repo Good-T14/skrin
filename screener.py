@@ -5,6 +5,7 @@ Flow:  download_universe()  ->  stock_prices table (about 2 years of daily bars 
        build_snapshot()     ->  one row of indicators per stock, stored in table `snapshot`
        apply_filters()      ->  filter the snapshot instantly (presets or custom filters)
 """
+import logging
 import time
 
 import numpy as np
@@ -12,7 +13,10 @@ import pandas as pd
 
 import data
 
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
+
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
+SNAP_VERSION = 2   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -73,7 +77,8 @@ def _yf_chunk(conn, chunk, years):
 def download_universe(db, symbols, demo=False, progress=None, batch=40, fresh_hours=6, years=2):
     """Download ~2 years of daily bars for many stocks, `batch` at a time.
     Resumable: stocks fetched within `fresh_hours` are skipped, and every batch is saved as it
-    arrives, so an interrupted scan keeps its progress. Returns a stats dict."""
+    arrives, so an interrupted scan keeps its progress. Stocks that fail are retried once in
+    small batches (Yahoo often rate-limits big requests). Returns a stats dict."""
     conn = data.connect(db)
     now = time.time()
     todo = []
@@ -85,27 +90,40 @@ def download_universe(db, symbols, demo=False, progress=None, batch=40, fresh_ho
             todo.append(s)
         stats = {"requested": len(symbols), "skipped_fresh": len(symbols) - len(todo), "ok": 0, "failed": []}
         total = max(1, len(todo))
-        for i in range(0, len(todo), batch):
-            chunk = todo[i:i + batch]
+
+        def process(chunk):
             try:
                 if demo:
                     since = (pd.Timestamp.today() - pd.Timedelta(days=365 * years)).strftime("%Y-%m-%d")
                     frames = {s: data._fake(s, since) for s in chunk}
                 else:
                     frames = _yf_chunk(conn, chunk, years)
-            except Exception:  # noqa: BLE001  (rate limit / network): keep going with the next batch
+            except Exception:  # noqa: BLE001  (rate limit / network)
                 frames = {}
             for s, df in frames.items():
                 data._upsert(conn, s, df)
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"fetched:{s}", str(time.time())))
                 stats["ok"] += 1
             conn.commit()
-            stats["failed"] += [s for s in chunk if s not in frames]
+            return [s for s in chunk if s not in frames]
+
+        failed = []
+        for i in range(0, len(todo), batch):
+            chunk = todo[i:i + batch]
+            failed += process(chunk)
             if progress:
                 done = min(len(todo), i + len(chunk))
-                progress(done / total, f"Downloading prices... {done} of {len(todo)} stocks")
+                progress(done / total * (0.9 if not demo else 1.0), f"Downloading prices... {done} of {len(todo)} stocks")
             if not demo:
                 time.sleep(0.4)
+        if failed and not demo:
+            retry, failed = failed, []
+            for i in range(0, len(retry), 10):
+                time.sleep(1.5)
+                failed += process(retry[i:i + 10])
+                if progress:
+                    progress(0.9 + 0.1 * min(1.0, (i + 10) / len(retry)), f"Retrying {len(retry)} stocks that failed...")
+        stats["failed"] = failed
         return stats
     finally:
         conn.close()
@@ -204,10 +222,19 @@ def compute_row(d):
         r[f"vwap_{per}"] = float(lv) if ok else np.nan
         r[f"vd_{per}"] = (last / lv - 1) * 100 if ok else np.nan
         r[f"z_{per}"] = (last - lv) / ls if ok and pd.notna(ls) and ls > 0 else np.nan
+        key = _period_key(d.index, per)
+        r[f"nb_{per}"] = int((key == key[-1]).sum())          # trading days since the VWAP last restarted
         pv = vw.shift(1)
         prev_above, prev_below = (c.shift(1) > pv), (c.shift(1) < pv)
         r[f"xu_{per}"] = _bars_since((c > vw) & ~prev_above & pv.notna(), 20)
         r[f"xd_{per}"] = _bars_since((c < vw) & ~prev_below & pv.notna(), 20)
+        valid = sd > 0
+        for k in (1, 2, 3):                                     # +-k sigma bands: price level now, and recent touches
+            has = ok and pd.notna(ls)
+            r[f"bl{k}_{per}"] = float(lv - k * ls) if has else np.nan
+            r[f"bu{k}_{per}"] = float(lv + k * ls) if has else np.nan
+            r[f"tl{k}_{per}"] = _bars_since(valid & (l <= vw - k * sd), 20)   # low pierced the -k sigma band
+            r[f"tu{k}_{per}"] = _bars_since(valid & (h >= vw + k * sd), 20)   # high pierced the +k sigma band
     return r
 
 
@@ -257,6 +284,7 @@ def save_snapshot(db, snap):
         out = snap.assign(last_date=snap["last_date"].dt.strftime("%Y-%m-%d"))
         out.to_sql("snapshot", conn, if_exists="replace", index=False)
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('snapshot_at', ?)", (str(time.time()),))
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('snapshot_ver', ?)", (str(SNAP_VERSION),))
         conn.commit()
     finally:
         conn.close()
@@ -266,13 +294,14 @@ def snapshot_info(db):
     conn = data.connect(db)
     try:
         row = conn.execute("SELECT value FROM meta WHERE key='snapshot_at'").fetchone()
+        vr = conn.execute("SELECT value FROM meta WHERE key='snapshot_ver'").fetchone()
         try:
             n, last = conn.execute("SELECT COUNT(*), MAX(last_date) FROM snapshot").fetchone()
         except Exception:  # noqa: BLE001
             n, last = 0, None
     finally:
         conn.close()
-    return {"at": float(row[0]) if row else None, "n": n, "last": last}
+    return {"at": float(row[0]) if row else None, "n": n, "last": last, "ver": int(vr[0]) if vr else 1}
 
 
 def load_snapshot(db):
@@ -399,3 +428,56 @@ def apply_filters(df, f):
     for _, m in parts:
         mask &= m
     return mask, parts
+
+
+# =========================================================== VWAP deviation screen
+ZONE_LABELS = ["Below −3σ", "−3σ to −2σ", "−2σ to −1σ", "−1σ to VWAP", "VWAP to +1σ", "+1σ to +2σ", "+2σ to +3σ", "Above +3σ"]
+
+
+def zone_label(z):
+    """Series of z-scores -> text zone (which VWAP band the close sits in)."""
+    return pd.cut(z, [-np.inf, -3, -2, -1, 0, 1, 2, 3, np.inf], labels=ZONE_LABELS, right=True).astype(object).fillna("n/a")
+
+
+VD_DEFAULTS = dict(vd_side="below", vd_q=1, vd_y=0, vd_rule="beyond", vd_days=5, vd_combine="all", vd_minbars=10)
+VD_RULES = {
+    "beyond": "Closes at or beyond the band",
+    "zone": "Closes inside that band zone only",
+    "touch": "Touched the band recently (intraday)",
+    "bounce": "Touched the band recently, closed back inside",
+}
+
+
+def apply_vwap_dev(df, c):
+    """VWAP deviation screen on the quarterly / yearly VWAP. c: dict with the vd_* settings.
+    Returns (mask, labels)."""
+    c = {**VD_DEFAULTS, **c}
+    below = c["vd_side"] != "above"
+    sgn, sym = (-1.0, "−") if below else (1.0, "+")
+    conds, labels = [], []
+    for P, k in (("Q", c["vd_q"] or 0), ("Y", c["vd_y"] or 0)):
+        if not k:
+            continue
+        zs = df[f"z_{P}"] * sgn                      # positive = stretched in the chosen direction
+        touch = df[f"{'tl' if below else 'tu'}{k}_{P}"] <= c["vd_days"]
+        rule = c["vd_rule"]
+        if rule == "beyond":
+            cond, txt = zs >= k, f"closes at or beyond {sym}{k}σ"
+        elif rule == "zone":
+            cond = (zs >= k) & (zs < k + 1) if k < 3 else zs >= 3
+            txt = f"closes between {sym}{k}σ and {sym}{k + 1}σ" if k < 3 else "closes beyond −3σ" if below else "closes beyond +3σ"
+        elif rule == "touch":
+            cond, txt = touch, f"{'low' if below else 'high'} touched {sym}{k}σ in the last {c['vd_days']} days"
+        else:
+            cond, txt = touch & (zs < k), f"touched {sym}{k}σ in the last {c['vd_days']} days and closed back inside"
+        cond = cond & (df[f"nb_{P}"] >= c["vd_minbars"])
+        conds.append(cond.fillna(False).astype(bool))
+        labels.append(f"{PERIODS[P]} VWAP: {txt}")
+    if not conds:
+        return pd.Series(True, index=df.index), []
+    mask = conds[0]
+    for m in conds[1:]:
+        mask = (mask & m) if c["vd_combine"] != "any" else (mask | m)
+    if len(conds) > 1:
+        labels.insert(1, "AND" if c["vd_combine"] != "any" else "OR")
+    return mask, labels
