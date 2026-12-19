@@ -19,7 +19,7 @@ import data
 import screener
 import screener_ui as sui
 
-BUILD = "2026-12-18.2"
+BUILD = "2026-12-18.3"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"
@@ -177,9 +177,12 @@ with top[4]:
             "- **Indicators** menu: VWAP (restarts every quarter/year/month/week, ±1σ and ±2σ bands), "
             "moving averages, Bollinger, RSI, MACD.\n"
             "- Drawings and settings are saved in your browser for each stock.\n\n"
-            "**Screener**\n"
-            "- Download prices once, pick a preset, fine-tune, then open a result in the chart and step "
-            "through the results with ◀ ▶.")
+            "**Screener** (three modes)\n"
+            "- *Screener*: filters on the left, results on the right, four table views.\n"
+            "- *VWAP deviation*: quarterly / yearly VWAP at −1σ, −2σ, −3σ, plus crosses of the previous "
+            "periods' VWAP (up to 2 back).\n"
+            "- *Absorption*: heavy volume + small or neutral candle + flattening RSI.\n"
+            "- Open any result in the chart and step through the results with ◀ ▶.")
 
 # ---------------------------------------------------------------- screener view
 if view == "Screener":

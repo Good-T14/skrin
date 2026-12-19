@@ -14,12 +14,13 @@ import streamlit as st
 import data
 import screener as sc
 
-BUILD = "2026-12-18.2"
+BUILD = "2026-12-18.3"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",
                "scr_sort": "Value traded", "scr_asc": False,
-               "vd_pill": None, "vd_search": "", "vd_sort": "Most stretched", **sc.VD_DEFAULTS}
+               "vd_pill": None, "vd_search": "", "vd_sort": "Most stretched", **sc.VD_DEFAULTS, **sc.VH_DEFAULTS,
+               "ab_pill": None, "ab_search": "", "ab_sort": "Most recent", **sc.AB_DEFAULTS}
 KEEP_KEYS = FILTER_KEYS + list(UI_DEFAULTS) + ["scan_scope", "scan_codes", "preset"]
 N = st.column_config.NumberColumn
 
@@ -34,6 +35,19 @@ VD_PRESETS = {
     "Bounce off −2σ (quarterly)": dict(vd_side="below", vd_q=2, vd_y=0, vd_rule="bounce", vd_days=5),
     "Quarterly ≥ +2σ": dict(vd_side="above", vd_q=2, vd_y=0, vd_rule="beyond"),
     "Yearly ≥ +2σ": dict(vd_side="above", vd_q=0, vd_y=2, vd_rule="beyond"),
+    "Crossed up prev. quarter VWAP": dict(vd_q=0, vd_y=0, vh_q="prev", vh_event="cross_up", vh_days=5),
+    "Crossed down prev. quarter VWAP": dict(vd_q=0, vd_y=0, vh_q="prev", vh_event="cross_down", vh_days=5),
+    "Crossed up prev. year VWAP": dict(vd_q=0, vd_y=0, vh_y="prev", vh_event="cross_up", vh_days=5),
+    "Crossed down prev. year VWAP": dict(vd_q=0, vd_y=0, vh_y="prev", vh_event="cross_down", vh_days=5),
+    "Reclaimed Q VWAP (prev or 2 back)": dict(vd_q=0, vd_y=0, vh_q="either", vh_event="cross_up", vh_days=10),
+}
+AB_PRESETS = {
+    "Seller absorption (today)": dict(ab_type="seller", ab_days=1),
+    "Buyer absorption (today)": dict(ab_type="buyer", ab_days=1),
+    "Seller absorption, last 3 days": dict(ab_type="seller", ab_days=3),
+    "Heavy-volume doji": dict(ab_type="either", ab_strict=True, ab_rvol=2.0, ab_days=2),
+    "Seller absorption after a drop": dict(ab_type="seller", ab_ctx=True, ab_ctx_pct=4.0, ab_days=3),
+    "Buyer absorption after a rally": dict(ab_type="buyer", ab_ctx=True, ab_ctx_pct=4.0, ab_days=3),
 }
 SORTS = {"Value traded": "value20_bn", "1D change": "chg_1d", "1M change": "chg_1m", "Relative volume": "rvol",
          "RSI": "rsi", "From 52w high": "from_hi", "Symbol": "symbol"}
@@ -78,14 +92,27 @@ def _on_pill():
 def _on_vd_pill():
     v = st.session_state.get("vd_pill")
     if v:
-        for k, val in {**sc.VD_DEFAULTS, **VD_PRESETS[v]}.items():
+        for k, val in {**sc.VD_DEFAULTS, **sc.VH_DEFAULTS, **VD_PRESETS[v]}.items():
             st.session_state[k] = val
 
 
 def reset_vd():
-    for k, v in sc.VD_DEFAULTS.items():
+    for k, v in {**sc.VD_DEFAULTS, **sc.VH_DEFAULTS}.items():
         st.session_state[k] = v
     st.session_state["vd_pill"] = None
+
+
+def _on_ab_pill():
+    v = st.session_state.get("ab_pill")
+    if v:
+        for k, val in {**sc.AB_DEFAULTS, **AB_PRESETS[v]}.items():
+            st.session_state[k] = val
+
+
+def reset_ab():
+    for k, v in sc.AB_DEFAULTS.items():
+        st.session_state[k] = v
+    st.session_state["ab_pill"] = None
 
 
 def goto_chart(sym, results=None, vwap_period=None):
@@ -178,9 +205,10 @@ def _ensure(db, demo, universe):
 
 
 def _status_row(db, demo, universe, info):
-    c0, c1, c2, c3 = st.columns([3.2, 5, 1.5, 1.5], vertical_alignment="center")
+    c0, c1, c2, c3 = st.columns([4.6, 4.4, 1.4, 1.4], vertical_alignment="center")
     with c0:
-        st.segmented_control("Mode", ["Screener", "VWAP deviation"], key="scr_mode", label_visibility="collapsed")
+        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption"], key="scr_mode",
+                             label_visibility="collapsed")
     age_h = (time.time() - info["at"]) / 3600 if info["at"] else 999
     c1.caption(f"**{info['n']:,} stocks** · latest prices **{info['last']}** · calculated {_ago(info['at'])}"
                + ("  ·  ⚠️ over a day old: press *Update data*" if age_h > 20 else ""))
@@ -394,6 +422,20 @@ def _vwap_dev(snap):
         st.slider("Min. trading days in the period", 0, 60, key="vd_minbars",
                   help="Right after a reset (new quarter / year) the VWAP rests on only a few days, so its bands "
                        "are unreliable. This hides stocks whose current period is shorter than this.")
+        st.markdown("**Historical VWAP cross**")
+        st.caption("Compare price with the *final* VWAP of earlier periods, up to 2 back. A cross only counts if it "
+                   "happened since the current period began.")
+        st.segmented_control("Quarterly VWAP of", list(sc.VH_LEVELS), key="vh_q", format_func=sc.VH_LEVELS.get,
+                             help="Previous = last completed quarter; 2 back = the quarter before that.")
+        st.segmented_control("Yearly VWAP of", list(sc.VH_LEVELS), key="vh_y", format_func=sc.VH_LEVELS.get)
+        hist_on = any((st.session_state.get(k) or "off") != "off" for k in ("vh_q", "vh_y"))
+        if hist_on:
+            st.selectbox("Price", list(sc.VH_EVENTS), format_func=sc.VH_EVENTS.get, key="vh_event")
+            if st.session_state["vh_event"].startswith("cross"):
+                st.slider("Within the last N trading days", 1, 20, key="vh_days")
+            if all((st.session_state.get(k) or "off") != "off" for k in ("vh_q", "vh_y")):
+                st.radio("When both are set", ["all", "any"], key="vh_combine", horizontal=True,
+                         format_func=lambda x: "Match both" if x == "all" else "Match either")
         with st.expander("Liquidity & extra filters"):
             st.select_slider("Min. avg traded value (Rp bn / day)", VALUE_OPTS, key="f_min_value_bn")
             st.number_input("Min. price (Rp)", min_value=0, step=10, key="f_min_price")
@@ -404,7 +446,7 @@ def _vwap_dev(snap):
         st.pills("Quick screens", list(VD_PRESETS), key="vd_pill", on_change=_on_vd_pill)
         t1, t2 = st.columns([3, 2], vertical_alignment="bottom")
         t1.text_input("Search", key="vd_search", placeholder="Code or company name", label_visibility="collapsed")
-        t2.selectbox("Sort by", ["Most stretched", "Value traded", "RSI", "1D change"], key="vd_sort",
+        t2.selectbox("Sort by", ["Most stretched", "Most recent cross", "Value traded", "RSI", "1D change"], key="vd_sort",
                      label_visibility="collapsed")
 
         base_f = {k: st.session_state["f_" + k] for k in ("min_value_bn", "min_price", "active_days", "rsi", "rvol_min")}
@@ -412,10 +454,14 @@ def _vwap_dev(snap):
         base = snap[base_mask]
         cfg_vd = _vd_config()
         cfg_vd["vd_side"] = cfg_vd["vd_side"] or "below"
+        cfg_vh = {k: st.session_state.get(k) or sc.VH_DEFAULTS[k] for k in sc.VH_DEFAULTS}
         dev_mask, labels = sc.apply_vwap_dev(base, cfg_vd)
-        res = _search(base[dev_mask], st.session_state["vd_search"])
+        hist_mask, hlabels, rec = sc.apply_vwap_hist(base, cfg_vh)
+        res = _search(base[dev_mask & hist_mask], st.session_state["vd_search"])
 
-        # --- how the market is distributed around each VWAP
+        if hist_on and base["hv1_Y"].notna().mean() < 0.5 and cfg_vh["vh_y"] != "off":
+            st.info("Most stocks do not have enough price history for the yearly VWAP of earlier years yet. "
+                    "Press *Update data* once to download 3 years of prices.")
         with st.expander("Where does the market sit? (stocks per VWAP zone)", expanded=False):
             c1, c2 = st.columns(2)
             pc = st.column_config.ProgressColumn("Share %", min_value=0, max_value=100, format="%.0f")
@@ -424,11 +470,14 @@ def _vwap_dev(snap):
                 col.dataframe(_zone_table(base, P, cfg_vd["vd_minbars"]), hide_index=True, column_config={"Share %": pc},
                               **stretch(st.dataframe))
 
-        active = [P for P, k in (("Q", cfg_vd["vd_q"]), ("Y", cfg_vd["vd_y"])) if k]
-        z0 = f"z_{active[0] if active else 'Q'}"
+        sigma_P = [P for P, k in (("Q", cfg_vd["vd_q"]), ("Y", cfg_vd["vd_y"])) if k]
+        hist_P = [P for P in ("Q", "Y") if cfg_vh[f"vh_{P.lower()}"] != "off"]
+        z0 = f"z_{(sigma_P or hist_P or ['Q'])[0]}"
         sort = st.session_state["vd_sort"]
         if sort == "Most stretched":
             res = res.sort_values(z0, ascending=below, na_position="last")
+        elif sort == "Most recent cross":
+            res = res.assign(_rec=rec.reindex(res.index)).sort_values("_rec", na_position="last").drop(columns="_rec")
         else:
             col, asc = {"Value traded": ("value20_bn", False), "RSI": ("rsi", True), "1D change": ("chg_1d", False)}[sort]
             res = res.sort_values(col, ascending=asc, na_position="last")
@@ -437,14 +486,15 @@ def _vwap_dev(snap):
         m1.metric("Stocks matching", f"{len(res):,}", f"of {len(base):,} liquid stocks", delta_color="off")
         m2.metric("Median RSI", f"{res['rsi'].median():.0f}" if len(res) else "n/a")
         m3.metric("Median 1D %", f"{res['chg_1d'].median():.2f}" if len(res) else "n/a")
-        st.caption("Rule: " + (" ".join(labels) if labels else "no VWAP condition selected (showing all liquid stocks)"))
+        rule = (" ".join(labels) if labels else "") + (" AND " if labels and hlabels else "") + " ".join(hlabels)
+        st.caption("Rule: " + (rule or "no VWAP condition selected (showing all liquid stocks)"))
         if res.empty:
             st.warning("No stock matches. Try a shallower band (e.g. −1σ), a shorter 'min. trading days', "
-                       "or 'Match either'.")
+                       "a longer look-back, or 'Match either'.")
             return
 
-        # --- table: both anchors, band prices on the chosen side
-        shown = active or ["Q", "Y"]
+        shown = [P for P in ("Q", "Y") if P in sigma_P or P in hist_P] or ["Q", "Y"]
+        plain = not (sigma_P or hist_P)
         cols = {"Symbol": res["symbol"].str.replace(".JK", "", regex=False), "Name": res["name"], "Close": res["close"]}
         cfg = {"Close": N(format="%.0f")}
         bp = "bl" if below else "bu"
@@ -452,13 +502,21 @@ def _vwap_dev(snap):
             cols[f"σ {P}"] = res[f"z_{P}"]
             cols[f"Zone {P}"] = sc.zone_label(res[f"z_{P}"]).values
             cols[f"VWAP {P}"] = res[f"vwap_{P}"]
-            for k in (1, 2, 3):
-                cols[f"{sg}{k}σ {P}"] = res[f"{bp}{k}_{P}"]
-                cfg[f"{sg}{k}σ {P}"] = N(format="%.0f", help=f"{sc.PERIODS[P]} VWAP {sg}{k}σ band price")
-            cols[f"Days {P}"] = res[f"nb_{P}"]
             cfg[f"σ {P}"] = N(format="%.2f", help=f"Position in {sc.PERIODS[P].lower()}-VWAP deviations")
             cfg[f"VWAP {P}"] = N(format="%.0f")
-            cfg[f"Days {P}"] = N(format="%.0f", help="Trading days since this VWAP restarted")
+            if P in sigma_P or plain:
+                for k in (1, 2, 3):
+                    cols[f"{sg}{k}σ {P}"] = res[f"{bp}{k}_{P}"]
+                    cfg[f"{sg}{k}σ {P}"] = N(format="%.0f", help=f"{sc.PERIODS[P]} VWAP {sg}{k}σ band price")
+                cols[f"Days {P}"] = res[f"nb_{P}"]
+                cfg[f"Days {P}"] = N(format="%.0f", help="Trading days since this VWAP restarted")
+            if P in hist_P:
+                for k, nm in ((1, "Prev"), (2, "2-ago")):
+                    cols[f"{nm} {P} VWAP"] = res[f"hv{k}_{P}"]
+                    cols[f"vs {nm} {P} %"] = res[f"hvd{k}_{P}"]
+                    cfg[f"{nm} {P} VWAP"] = N(format="%.0f", help=f"Final VWAP of the {'previous' if k == 1 else 'second previous'} {sc.NOUN[P]}")
+                    cfg[f"vs {nm} {P} %"] = N(format="%.1f", help="Distance of today's close from that level")
+                cols[f"Cross {P}"] = _cross_text(res, P)
         cols["RSI"], cols["RVOL"], cols["1D %"], cols["Value Rp bn/d"] = res["rsi"], res["rvol"], res["chg_1d"], res["value20_bn"]
         cfg.update({"RSI": N(format="%.0f"), "RVOL": N(format="%.1f"), "1D %": N(format="%.1f"),
                     "Value Rp bn/d": N(format="%.1f")})
@@ -466,6 +524,107 @@ def _vwap_dev(snap):
         _results_block(res, show, cfg, shown[0], "vd_table")
     st.caption("A price below the −2σ band is statistically stretched versus that period's VWAP. That can mean an "
                "oversold bounce or a genuine breakdown, so check the chart. Not a buy or sell signal.")
+
+
+def _cross_text(res, P):
+    ups = {k: res[f"hxu{k}_{P}"].values for k in (1, 2)}
+    dns = {k: res[f"hxd{k}_{P}"].values for k in (1, 2)}
+    out = []
+    for j in range(len(res)):
+        parts = []
+        for k, nm in ((1, "prev"), (2, "2 back")):
+            if not np.isnan(ups[k][j]):
+                parts.append(f"↑ {nm} ({int(ups[k][j])}d ago)")
+            if not np.isnan(dns[k][j]):
+                parts.append(f"↓ {nm} ({int(dns[k][j])}d ago)")
+        out.append(" · ".join(parts))
+    return out
+
+
+# ---------------------------------------------------------------- absorption
+def _absorption(snap):
+    left, right = st.columns([1, 2.9], gap="medium")
+    with left:
+        h1, h2 = st.columns([1, 1], vertical_alignment="center")
+        h1.markdown("**Absorption**")
+        h2.button("Reset", on_click=reset_ab, key="ab_reset", icon=":material/restart_alt:", **stretch(st.button))
+        st.segmented_control("Type", list(sc.AB_TYPES), key="ab_type", format_func=sc.AB_TYPES.get)
+        st.markdown("**1 · High volume**")
+        st.slider("Volume vs 20-day average (×)", 1.0, 5.0, step=0.1, key="ab_rvol",
+                  help="2.0 = the bar traded at least double its recent average volume.")
+        st.markdown("**2 · Candle**")
+        st.slider("Small candle: body ≤ N × ATR", 0.1, 1.5, step=0.05, key="ab_body",
+                  help="Body = |close − open|. ATR = 14-day average true range. A small body on heavy volume means "
+                       "price went nowhere despite the effort.")
+        st.checkbox("Small candle only (strict)", key="ab_strict",
+                    help="Off: seller absorption also accepts any candle that closed at/above its open, buyer "
+                         "absorption any candle closing at/below its open. On: only small candles count.")
+        st.markdown("**3 · Flattening RSI**")
+        st.slider("Look back (bars)", 3, 8, key="ab_rsi_l")
+        st.slider("RSI may move at most (points)", 0.5, 10.0, step=0.5, key="ab_rsi_tol",
+                  help="RSI now versus RSI that many bars ago.")
+        st.checkbox("…and it was moving more before (decelerating)", key="ab_decel",
+                    help="Requires the RSI change in the window before to be larger than in the latest window.")
+        st.markdown("**Signal timing**")
+        st.slider("Signal within the last N bars", 1, 5, key="ab_days", help="1 = today's bar only.")
+        st.checkbox("Require a prior move into the bar", key="ab_ctx",
+                    help="Seller absorption after a fall, buyer absorption after a rise (move over the 10 bars before the signal bar).")
+        if st.session_state["ab_ctx"]:
+            st.slider("Prior move at least (%)", 1.0, 15.0, step=0.5, key="ab_ctx_pct")
+        with st.expander("Liquidity & extra filters"):
+            st.select_slider("Min. avg traded value (Rp bn / day)", VALUE_OPTS, key="f_min_value_bn")
+            st.number_input("Min. price (Rp)", min_value=0, step=10, key="f_min_price")
+            st.slider("Hide stocks not traded for N days", 1, 30, key="f_active_days")
+            st.slider("RSI (14) range", 0, 100, key="f_rsi")
+    with right:
+        st.pills("Quick screens", list(AB_PRESETS), key="ab_pill", on_change=_on_ab_pill)
+        st.caption("**Seller absorption** (bullish): heavy volume, the candle closes at or above its open (or is small) "
+                   "and RSI is flattening: selling was absorbed by buyers. **Buyer absorption** (bearish) is the mirror "
+                   "image: heavy volume, close at or below the open (or small), RSI flat.")
+        t1, t2 = st.columns([3, 2], vertical_alignment="bottom")
+        t1.text_input("Search", key="ab_search", placeholder="Code or company name", label_visibility="collapsed")
+        t2.selectbox("Sort by", ["Most recent", "Highest RVOL", "Smallest body", "Flattest RSI", "Value traded"],
+                     key="ab_sort", label_visibility="collapsed")
+
+        base_f = {k: st.session_state["f_" + k] for k in ("min_value_bn", "min_price", "active_days", "rsi")}
+        base_mask, _ = sc.apply_filters(snap, base_f)
+        base = snap[base_mask]
+        cfg_ab = {k: st.session_state.get(k, v) for k, v in sc.AB_DEFAULTS.items()}
+        cfg_ab["ab_type"] = cfg_ab["ab_type"] or "seller"
+        mask, info, labels = sc.apply_absorption(base, cfg_ab)
+        res = _search(base[mask], st.session_state["ab_search"])
+        inf = info.loc[res.index]
+        order = {"Most recent": (["bar", "rvol"], [True, False]), "Highest RVOL": (["rvol"], [False]),
+                 "Smallest body": (["body"], [True]), "Flattest RSI": (["_flat"], [True]),
+                 "Value traded": (["_val"], [False])}[st.session_state["ab_sort"]]
+        key_df = inf.assign(_flat=inf["rsi_chg"].abs(), _val=res["value20_bn"])
+        idx = key_df.sort_values(order[0], ascending=order[1], na_position="last").index
+        res, inf = res.loc[idx], inf.loc[idx]
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Stocks matching", f"{len(res):,}", f"of {len(base):,} liquid stocks", delta_color="off")
+        m2.metric("Seller / buyer", f"{int((inf['kind'] == 'Seller absorption').sum())} / {int((inf['kind'] == 'Buyer absorption').sum())}")
+        m3.metric("Median RVOL", f"{inf['rvol'].median():.1f}×" if len(res) else "n/a")
+        st.caption("Rule: " + "  ·  ".join(labels))
+        if res.empty:
+            st.warning("No stock matches. Try a lower volume multiple, a larger RSI tolerance, a wider look-back, "
+                       "or switch off the strict / prior-move options.")
+            return
+        ago = np.where(inf["bar"] == 0, "today", inf["bar"].astype(int).astype(str) + "d ago")
+        show = pd.DataFrame({
+            "Symbol": res["symbol"].str.replace(".JK", "", regex=False), "Name": res["name"], "Close": res["close"],
+            "Signal": inf["kind"].values, "When": ago, "RVOL": inf["rvol"].values, "Body/ATR": inf["body"].values,
+            "Candle": inf["candle"].values, "RSI": inf["rsi"].values, "RSI Δ": inf["rsi_chg"].values,
+            "1D %": res["chg_1d"].values, "Value Rp bn/d": res["value20_bn"].values,
+        }).reset_index(drop=True)
+        cfg = {"Close": N(format="%.0f"), "RVOL": N(format="%.1f", help="Volume of the signal bar ÷ prior 20-day average"),
+               "Body/ATR": N(format="%.2f", help="Candle body in ATRs: small = price went nowhere"),
+               "RSI": N(format="%.0f", help="RSI at the signal bar"),
+               "RSI Δ": N(format="%.1f", help=f"RSI change over the last {cfg_ab['ab_rsi_l']} bars at the signal bar (near 0 = flat)"),
+               "1D %": N(format="%.1f"), "Value Rp bn/d": N(format="%.1f")}
+        _results_block(res, show, cfg, None, "ab_table")
+    st.caption("Absorption is a context signal: heavy effort with little result. Confirm on the chart (where is price "
+               "relative to support, resistance and VWAP?) before acting. Not a buy or sell signal.")
 
 
 # -------------------------------------------------------------------- page
@@ -476,7 +635,10 @@ def render(db, demo, names):
         return
     snap = _snap(db, info["at"])
     _status_row(db, demo, universe, info)
-    if (st.session_state.get("scr_mode") or "Screener") == "VWAP deviation":
+    mode = st.session_state.get("scr_mode") or "Screener"
+    if mode == "VWAP deviation":
         _vwap_dev(snap)
+    elif mode == "Absorption":
+        _absorption(snap)
     else:
         _general(snap)

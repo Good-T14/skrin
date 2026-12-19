@@ -16,8 +16,8 @@ import data
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
-SNAP_VERSION = 2   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
-BUILD = "2026-12-18.2"
+SNAP_VERSION = 3   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-18.3"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -60,11 +60,16 @@ def _split(raw, batch):
     return out
 
 
-def _yf_chunk(conn, chunk, years):
+def _has_deep(conn, s):
+    """True once `years` of history (or the full history, via the chart) is stored for the stock."""
+    return conn.execute("SELECT 1 FROM meta WHERE key IN (?, ?) LIMIT 1", (f"deep:{s}", f"full:{s}")).fetchone() is not None
+
+
+def _yf_chunk(conn, chunk, years, deep):
     import yfinance as yf
     lasts = {s: data._last_date(conn, s) for s in chunk}
-    have = [s for s in chunk if lasts[s]]
-    new = [s for s in chunk if not lasts[s]]
+    have = [s for s in chunk if lasts[s] and s not in deep]
+    new = [s for s in chunk if s in deep or not lasts[s]]
     frames = {}
     kw = dict(interval="1d", auto_adjust=False, group_by="ticker", progress=False, threads=True)
     if new:
@@ -75,8 +80,9 @@ def _yf_chunk(conn, chunk, years):
     return frames
 
 
-def download_universe(db, symbols, demo=False, progress=None, batch=40, fresh_hours=6, years=2):
-    """Download ~2 years of daily bars for many stocks, `batch` at a time.
+def download_universe(db, symbols, demo=False, progress=None, batch=40, fresh_hours=6, years=3):
+    """Download ~3 years of daily bars for many stocks, `batch` at a time (3 years are needed for the
+    yearly VWAP of two years ago). Stocks that only have a shorter history get a one-time deeper fetch.
     Resumable: stocks fetched within `fresh_hours` are skipped, and every batch is saved as it
     arrives, so an interrupted scan keeps its progress. Stocks that fail are retried once in
     small batches (Yahoo often rate-limits big requests). Returns a stats dict."""
@@ -86,24 +92,27 @@ def download_universe(db, symbols, demo=False, progress=None, batch=40, fresh_ho
     try:
         for s in symbols:
             r = conn.execute("SELECT value FROM meta WHERE key=?", (f"fetched:{s}",)).fetchone()
-            if r and now - float(r[0]) < fresh_hours * 3600 and data._last_date(conn, s):
+            if r and now - float(r[0]) < fresh_hours * 3600 and data._last_date(conn, s) and _has_deep(conn, s):
                 continue
             todo.append(s)
         stats = {"requested": len(symbols), "skipped_fresh": len(symbols) - len(todo), "ok": 0, "failed": []}
         total = max(1, len(todo))
 
         def process(chunk):
+            deep = {s for s in chunk if not _has_deep(conn, s)}
             try:
                 if demo:
                     since = (pd.Timestamp.today() - pd.Timedelta(days=365 * years)).strftime("%Y-%m-%d")
                     frames = {s: data._fake(s, since) for s in chunk}
                 else:
-                    frames = _yf_chunk(conn, chunk, years)
+                    frames = _yf_chunk(conn, chunk, years, deep)
             except Exception:  # noqa: BLE001  (rate limit / network)
                 frames = {}
             for s, df in frames.items():
                 data._upsert(conn, s, df)
                 conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"fetched:{s}", str(time.time())))
+                if s in deep:
+                    conn.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (f"deep:{s}", "1"))
                 stats["ok"] += 1
             conn.commit()
             return [s for s in chunk if s not in frames]
@@ -139,6 +148,19 @@ def _period_key(idx, per):
     if per == "M":
         return np.asarray(idx.year) * 12 + np.asarray(idx.month) - 1
     return (np.asarray((idx - pd.Timestamp("1970-01-01")).days) + 3) // 7  # weeks starting Monday
+
+
+PERIOD_TOL = {"Y": 10, "Q": 10, "M": 6, "W": 3}     # a period counts as complete if data starts within N days of its start
+
+
+def _period_start(ts, per):
+    if per == "Y":
+        return pd.Timestamp(ts.year, 1, 1)
+    if per == "Q":
+        return pd.Timestamp(ts.year, 3 * ((ts.month - 1) // 3) + 1, 1)
+    if per == "M":
+        return pd.Timestamp(ts.year, ts.month, 1)
+    return (ts - pd.Timedelta(days=ts.weekday())).normalize()
 
 
 def vwap_bands(d, per):
@@ -196,6 +218,22 @@ def compute_row(d):
         rsi = 100 - 100 / (1 + au / ad)
     r["rsi"] = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else np.nan
 
+    # --- absorption features for the last 5 bars (b0 = latest) and RSI for the last 21 bars
+    tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    body = ((c - d["open"]).abs() / atr).replace([np.inf, -np.inf], np.nan)
+    arv = (v / v.shift(1).rolling(20).mean()).replace([np.inf, -np.inf], np.nan)
+    aup, adn = (c >= d["open"]).astype(float), (c <= d["open"]).astype(float)
+    apc = (c.shift(1) / c.shift(11) - 1) * 100            # price move into the bar (previous 10 bars)
+
+    def at(series, i):
+        return float(series.iloc[-1 - i]) if n > i and pd.notna(series.iloc[-1 - i]) else np.nan
+    for i in range(5):
+        r[f"arv_b{i}"], r[f"abd_b{i}"] = at(arv, i), at(body, i)
+        r[f"aup_b{i}"], r[f"adn_b{i}"], r[f"apc_b{i}"] = at(aup, i), at(adn, i), at(apc, i)
+    for j in range(21):
+        r[f"rsi_b{j}"] = at(rsi, j)
+
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     hist = macd - macd.ewm(span=9, adjust=False).mean()
     r["macd_hist"] = float(hist.iloc[-1])
@@ -225,6 +263,19 @@ def compute_row(d):
         r[f"z_{per}"] = (last - lv) / ls if ok and pd.notna(ls) and ls > 0 else np.nan
         key = _period_key(d.index, per)
         r[f"nb_{per}"] = int((key == key[-1]).sum())          # trading days since the VWAP last restarted
+        # final VWAP of the previous period and of the one before it ("historical VWAP"), and whether price crossed
+        # through that fixed level since the current period began
+        kser = pd.Series(key, index=d.index)
+        last_vw = vw.groupby(kser).last()
+        first_dt = pd.Series(d.index, index=d.index).groupby(kser).first()
+        in_cur, prev_c = (key == key[-1]), c.shift(1)
+        for k in (1, 2):
+            lvl, fd = last_vw.get(key[-1] - k, np.nan), first_dt.get(key[-1] - k, pd.NaT)
+            good = pd.notna(lvl) and lvl > 0 and pd.notna(fd) and (fd - _period_start(fd, per)).days <= PERIOD_TOL[per]
+            r[f"hv{k}_{per}"] = float(lvl) if good else np.nan
+            r[f"hvd{k}_{per}"] = (last / lvl - 1) * 100 if good else np.nan
+            r[f"hxu{k}_{per}"] = _bars_since((c > lvl) & (prev_c <= lvl) & in_cur, 20) if good else np.nan
+            r[f"hxd{k}_{per}"] = _bars_since((c < lvl) & (prev_c >= lvl) & in_cur, 20) if good else np.nan
         pv = vw.shift(1)
         prev_above, prev_below = (c.shift(1) > pv), (c.shift(1) < pv)
         r[f"xu_{per}"] = _bars_since((c > vw) & ~prev_above & pv.notna(), 20)
@@ -240,7 +291,7 @@ def compute_row(d):
 
 
 # ================================================================== snapshot
-def _load_prices(db, days=900):
+def _load_prices(db, days=1200):
     conn = data.connect(db)
     try:
         mx = conn.execute("SELECT MAX(date) FROM stock_prices").fetchone()[0]
@@ -482,3 +533,120 @@ def apply_vwap_dev(df, c):
     if len(conds) > 1:
         labels.insert(1, "AND" if c["vd_combine"] != "any" else "OR")
     return mask, labels
+
+
+# ================================================= historical VWAP cross screen
+VH_DEFAULTS = dict(vh_q="off", vh_y="off", vh_event="cross_up", vh_days=5, vh_combine="all")
+VH_LEVELS = {"off": "Off", "prev": "Previous", "prev2": "2 back", "either": "Either"}
+VH_EVENTS = {"cross_up": "Crossed up through", "cross_down": "Crossed down through",
+             "above": "Is above", "below": "Is below"}
+NOUN = {"Q": "quarter", "Y": "year", "M": "month", "W": "week"}
+
+
+def apply_vwap_hist(df, c):
+    """Price vs the FINAL VWAP of earlier periods (up to 2 periods back).
+    A cross counts only if it happened since the current period began.
+    Returns (mask, labels, recency) where recency = bars since the qualifying cross (NaN for above/below)."""
+    c = {**VH_DEFAULTS, **c}
+    conds, labels, recs = [], [], []
+    ev, days = c["vh_event"], c["vh_days"]
+    for P in ("Q", "Y"):
+        sel = c[f"vh_{P.lower()}"]
+        ks = {"prev": [1], "prev2": [2], "either": [1, 2]}.get(sel, [])
+        if not ks:
+            continue
+        cond = pd.Series(False, index=df.index)
+        rec = pd.Series(np.inf, index=df.index)
+        for k in ks:
+            if ev == "cross_up":
+                b = df[f"hxu{k}_{P}"]
+                cond |= (b <= days).fillna(False)
+                rec = np.minimum(rec, b.fillna(np.inf))
+            elif ev == "cross_down":
+                b = df[f"hxd{k}_{P}"]
+                cond |= (b <= days).fillna(False)
+                rec = np.minimum(rec, b.fillna(np.inf))
+            elif ev == "above":
+                cond |= (df[f"hvd{k}_{P}"] > 0).fillna(False)
+            else:
+                cond |= (df[f"hvd{k}_{P}"] < 0).fillna(False)
+        which = {1: f"previous {NOUN[P]}'s", 2: f"the {NOUN[P]} before that's"}
+        what = " or ".join(which[k] for k in ks)
+        tail = f" in the last {days} days" if ev.startswith("cross") else ""
+        verb = {"cross_up": "crossed up through", "cross_down": "crossed down through", "above": "is above", "below": "is below"}[ev]
+        labels.append(f"Price {verb} {what} VWAP{tail} ({sc_name(P)} anchor)")
+        conds.append(cond.astype(bool))
+        recs.append(rec.replace(np.inf, np.nan))
+    if not conds:
+        return pd.Series(True, index=df.index), [], pd.Series(np.nan, index=df.index)
+    mask = conds[0]
+    for m in conds[1:]:
+        mask = (mask & m) if c["vh_combine"] != "any" else (mask | m)
+    if len(conds) > 1:
+        labels.insert(1, "AND" if c["vh_combine"] != "any" else "OR")
+    rec = pd.concat(recs, axis=1).min(axis=1)
+    return mask, labels, rec
+
+
+def sc_name(P):
+    return PERIODS[P].lower()
+
+
+# ============================================================ absorption screen
+AB_DEFAULTS = dict(ab_type="seller", ab_rvol=1.5, ab_body=0.35, ab_strict=False, ab_rsi_l=5, ab_rsi_tol=3.0,
+                   ab_decel=False, ab_days=2, ab_ctx=False, ab_ctx_pct=3.0)
+AB_TYPES = {"seller": "Seller absorption (bullish)", "buyer": "Buyer absorption (bearish)", "either": "Either"}
+
+
+def apply_absorption(df, c):
+    """Absorption = heavy volume + a candle that went nowhere + a flattening RSI.
+      Seller absorption: close >= open (or a small candle)   -> sellers were absorbed by buyers
+      Buyer absorption : close <= open (or a small candle)   -> buyers were absorbed by sellers
+      Flattening RSI   : |RSI now - RSI L bars ago| <= tolerance (optionally: and it was moving more before)
+    The signal bar can be any of the last `ab_days` bars. Returns (mask, info DataFrame, labels)."""
+    c = {**AB_DEFAULTS, **c}
+    L, n, tol = int(c["ab_rsi_l"]), int(c["ab_days"]), float(c["ab_rsi_tol"])
+    best = {"seller": pd.Series(np.nan, index=df.index), "buyer": pd.Series(np.nan, index=df.index)}
+    for i in reversed(range(n)):                       # oldest first, so the most recent match wins
+        small = df[f"abd_b{i}"] <= c["ab_body"]
+        heavy = df[f"arv_b{i}"] >= c["ab_rvol"]
+        up, dn = df[f"aup_b{i}"] == 1, df[f"adn_b{i}"] == 1
+        d1 = (df[f"rsi_b{i}"] - df[f"rsi_b{i + L}"]).abs()
+        flat = d1 <= tol
+        if c["ab_decel"]:
+            flat &= (df[f"rsi_b{i + L}"] - df[f"rsi_b{i + 2 * L}"]).abs() > d1
+        seller = heavy & (small if c["ab_strict"] else (up | small)) & flat
+        buyer = heavy & (small if c["ab_strict"] else (dn | small)) & flat
+        if c["ab_ctx"]:                                  # seller absorption after a fall, buyer absorption after a rise
+            seller &= df[f"apc_b{i}"] <= -c["ab_ctx_pct"]
+            buyer &= df[f"apc_b{i}"] >= c["ab_ctx_pct"]
+        best["seller"] = best["seller"].where(~seller.fillna(False), float(i))
+        best["buyer"] = best["buyer"].where(~buyer.fillna(False), float(i))
+    want = {"seller": ["seller"], "buyer": ["buyer"], "either": ["seller", "buyer"]}[c["ab_type"]]
+    s_bar = best["seller"] if "seller" in want else pd.Series(np.nan, index=df.index)
+    b_bar = best["buyer"] if "buyer" in want else pd.Series(np.nan, index=df.index)
+    mask = s_bar.notna() | b_bar.notna()
+    bar = pd.concat([s_bar, b_bar], axis=1).min(axis=1)
+    both = s_bar.notna() & b_bar.notna() & (s_bar == b_bar)
+    kind = np.where(both, "Both (small candle)", np.where(s_bar.notna() & (b_bar.isna() | (s_bar <= b_bar)), "Seller absorption", "Buyer absorption"))
+    idx = np.nan_to_num(bar.values, nan=0).astype(int)
+    rows = np.arange(len(df))
+
+    def pick(prefix):
+        return np.column_stack([df[f"{prefix}_b{i}"].values for i in range(5)])[rows, idx]
+    rv, bd, up, dn = pick("arv"), pick("abd"), pick("aup"), pick("adn")
+    rsi_now = np.column_stack([df[f"rsi_b{i}"].values for i in range(5)])[rows, idx]
+    rsi_then = np.column_stack([df[f"rsi_b{i + L}"].values for i in range(5)])[rows, idx]
+    candle = np.where(bd <= c["ab_body"], "Small", np.where((up == 1) & (dn == 0), "Green", np.where((dn == 1) & (up == 0), "Red", "Flat")))
+    info = pd.DataFrame({"kind": kind, "bar": idx, "rvol": rv, "body": bd, "candle": candle,
+                         "rsi": rsi_now, "rsi_chg": rsi_now - rsi_then}, index=df.index)
+    side = {"seller": "close ≥ open (or small candle)", "buyer": "close ≤ open (or small candle)",
+            "either": "close ≥ open for sellers / close ≤ open for buyers (or a small candle)"}[c["ab_type"]]
+    if c["ab_strict"]:
+        side = "small candle"
+    labels = [f"Volume ≥ {c['ab_rvol']:g}× average", f"Candle: {side} (body ≤ {c['ab_body']:g}× ATR)",
+              f"RSI flat: moved ≤ {tol:g} pts over {L} bars" + (" and was moving more before" if c["ab_decel"] else ""),
+              f"Signal in the last {n} bar{'s' if n > 1 else ''}"]
+    if c["ab_ctx"]:
+        labels.append(f"After a move of ≥ {c['ab_ctx_pct']:g}% into the bar")
+    return mask, info, labels
