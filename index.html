@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
-<!-- BUILD:2026-12-18.3 -->
+<!-- BUILD:2026-12-19.1 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>IHSG - Chart</title>
@@ -127,6 +127,10 @@
       <ul><li>Indicators &#9662; &rarr; VWAP. It restarts every <b>quarter</b>, <b>year</b>, <b>month</b> or <b>week</b> (your choice).</li>
       <li>Green lines are &plusmn;1&sigma; and blue dashed lines &plusmn;2&sigma; (volume-weighted standard deviations). Price beyond &plusmn;2&sigma; is statistically stretched.</li>
       <li>The index itself often has no volume on Yahoo; then all days are weighted equally.</li></ul>
+      <h4>Pivot points</h4>
+      <ul><li>Indicators &#9662; &rarr; Pivot points. Types: <b>Standard, Fibonacci, Woodie, Classic, Camarilla, DeMark</b>.</li>
+      <li>Levels come from the <b>previous</b> day / week / month / quarter / year and stay fixed for the current one: P = pivot, R = resistance, S = support.</li>
+      <li>The period must be at least as long as the chart timeframe (a weekly chart cannot show daily pivots).</li></ul>
       <h4>Saved automatically</h4>
       <ul><li>Your drawings (per stock) and chart settings are stored in this browser.</li></ul>
     </div>
@@ -153,6 +157,7 @@ const S = {
   magnet: false, log: false, color: '#2962ff', width: 2,
   ind: {sma20:false, sma50:false, sma200:false, ema20:false, bb:false, vol:true, rsi:false, macd:false},
   vwap: {on: true, per: 'Q', b1: true, b2: true},
+  pivot: {on: false, type: 'std', per: 'W'},
   sym: '^JKSE', label: 'IHSG', name: 'IDX Composite', dec: 2,
   hist: [],
 };
@@ -160,11 +165,12 @@ const INDEX = '^JKSE', PREF_KEY = 'ihsg_prefs_v1';
 if (EMB) { S.sym = window.IHSG_DATA.symbol; S.label = window.IHSG_DATA.label; }
 function loadPrefs() { try { const p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
   if (p.tf) S.tf = p.tf; if (p.type) S.type = p.type;
-  if (p.ind) Object.assign(S.ind, p.ind); if (p.vwap) Object.assign(S.vwap, p.vwap);
+  if (p.ind) Object.assign(S.ind, p.ind); if (p.vwap) Object.assign(S.vwap, p.vwap); if (p.pivot) Object.assign(S.pivot, p.pivot);
   S.log = !!p.log; S.magnet = !!p.magnet; if (!EMB && p.sym) S.sym = p.sym; } catch (e) {} }
-function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({tf: S.tf, type: S.type, ind: S.ind, vwap: S.vwap, log: S.log, magnet: S.magnet, sym: S.sym})); } catch (e) {} }
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({tf: S.tf, type: S.type, ind: S.ind, vwap: S.vwap, pivot: S.pivot, log: S.log, magnet: S.magnet, sym: S.sym})); } catch (e) {} }
 loadPrefs();
 if (EMB && window.IHSG_DATA.vwap_per) { S.vwap.on = true; S.vwap.per = window.IHSG_DATA.vwap_per; }   // opened from a VWAP screen
+if (EMB && window.IHSG_DATA.pivot) { S.pivot.on = true; Object.assign(S.pivot, window.IHSG_DATA.pivot); }   // opened from a pivot screen
 
 /* ------------------------------------------------------------------ chart */
 const chartEl = $('#chart'), wrap = $('#wrap');
@@ -267,6 +273,7 @@ function rebuildSubs() {
 let vwapSeries = [];
 function periodKey(t, per) {
   const d = new Date(t * 1000), y = d.getUTCFullYear(), m = d.getUTCMonth();
+  if (per === 'D') return Math.floor(t / 86400);
   if (per === 'Y') return y;
   if (per === 'Q') return y * 4 + Math.floor(m / 3);
   if (per === 'M') return y * 12 + m;
@@ -312,12 +319,66 @@ function rebuildVwap() {
 }
 const VW_NAMES = {Q: 'Quarterly', Y: 'Yearly', M: 'Monthly', W: 'Weekly'};
 
+/* ------------------------------------------------------------- Pivot points */
+// Levels are computed from the PREVIOUS completed period (day / week / month / quarter / year) and apply to the next one.
+const PIVOT_TYPES = {std: 'Standard', fib: 'Fibonacci', wdy: 'Woodie', cls: 'Classic', cam: 'Camarilla', dm: 'DeMark'};
+const PIVOT_PERIODS = {D: 'Daily', W: 'Weekly', M: 'Monthly', Q: 'Quarterly', Y: 'Yearly'};
+function pivotLevels(kind, O, H, L, C) {
+  const R = H - L, P = (H + L + C) / 3;
+  switch (kind) {
+    case 'fib': return {P, R1: P + .382 * R, R2: P + .618 * R, R3: P + R, S1: P - .382 * R, S2: P - .618 * R, S3: P - R};
+    case 'wdy': { const p = (H + L + 2 * C) / 4; return {P: p, R1: 2 * p - L, R2: p + R, R3: H + 2 * (p - L), S1: 2 * p - H, S2: p - R, S3: L - 2 * (H - p)}; }
+    case 'cls': return {P, R1: 2 * P - L, R2: P + R, R3: P + 2 * R, R4: P + 3 * R, S1: 2 * P - H, S2: P - R, S3: P - 2 * R, S4: P - 3 * R};
+    case 'cam': { const k = [1.1 / 12, 1.1 / 6, 1.1 / 4, 1.1 / 2]; const o = {P};
+      k.forEach((m, i) => { o['R' + (i + 1)] = C + R * m; o['S' + (i + 1)] = C - R * m; }); return o; }
+    case 'dm': { const X = C < O ? H + 2 * L + C : C > O ? 2 * H + L + C : H + L + 2 * C; return {P: X / 4, R1: X / 2 - L, S1: X / 2 - H}; }
+    default: return {P, R1: 2 * P - L, R2: P + R, R3: H + 2 * (P - L), S1: 2 * P - H, S2: P - R, S3: L - 2 * (H - P)};
+  }
+}
+let pivotSeries = [];
+const PV_ORDER = ['D', 'W', 'M', 'Q', 'Y'];
+function pivotColor(name) {
+  if (name === 'P') return '#ffb300';
+  const i = +name[1] - 1;
+  return (name[0] === 'R' ? ['#ef5350', '#e57373', '#ff8a80', '#ffcdd2'] : ['#26a69a', '#4db6ac', '#80cbc4', '#b2dfdb'])[i];
+}
+function rebuildPivots() {
+  pivotSeries.forEach(s => { try { chart.removeSeries(s); } catch (e) {} });
+  pivotSeries = [];
+  if (!S.pivot.on || !S.bars.length) return;
+  if (PV_ORDER.indexOf(S.pivot.per) < PV_ORDER.indexOf(S.tf)) {
+    toast('Pivot period must be at least the chart timeframe (use a ' + PIVOT_PERIODS[S.tf].toLowerCase() + ' period or longer).', 6000); return;
+  }
+  const groups = []; let key = null;
+  S.bars.forEach((b, i) => {
+    const k = periodKey(b.time, S.pivot.per);
+    if (k !== key) { key = k; groups.push({o: b.open, h: b.high, l: b.low, c: b.close, from: i, to: i}); }
+    else { const g = groups[groups.length - 1]; g.h = Math.max(g.h, b.high); g.l = Math.min(g.l, b.low); g.c = b.close; g.to = i; }
+  });
+  if (groups.length < 2) return;
+  const data = {};
+  for (let g = 1; g < groups.length; g++) {
+    const p = groups[g - 1], lv = pivotLevels(S.pivot.type, p.o, p.h, p.l, p.c);
+    for (const [name, val] of Object.entries(lv)) {
+      const arr = data[name] || (data[name] = []);
+      for (let i = groups[g].from; i <= groups[g].to; i++) arr.push({time: S.T[i], value: val});
+    }
+  }
+  Object.keys(data).forEach(name => {
+    const s = chart.addSeries(LW.LineSeries, {color: pivotColor(name), lineWidth: name === 'P' ? 2 : 1, lineType: 1, title: name,
+      lastValueVisible: true, priceLineVisible: false, crosshairMarkerVisible: false, autoscaleInfoProvider: () => null});
+    s.setData(data[name]); pivotSeries.push(s);
+  });
+}
+
 /* indicators dropdown */
 (function buildDropdown() {
   const rows = [
     ...Object.entries(OVERLAYS).map(([id, o]) => [id, o.label, o.colors[0]]),
     ['vol', 'Volume', '#78909c'], ['rsi', 'RSI (14)', '#b388ff'], ['macd', 'MACD (12, 26, 9)', '#2196f3'],
   ];
+  const pvTypeOpt = Object.entries(PIVOT_TYPES).map(([v, l]) => `<option value="${v}" ${S.pivot.type === v ? 'selected' : ''}>${l}</option>`).join('');
+  const pvPerOpt = Object.entries(PIVOT_PERIODS).map(([v, l]) => `<option value="${v}" ${S.pivot.per === v ? 'selected' : ''}>${l}</option>`).join('');
   const opt = Object.entries(VW_NAMES).map(([v, l]) => `<option value="${v}" ${S.vwap.per === v ? 'selected' : ''}>${l}</option>`).join('');
   $('#indDd').innerHTML =
     `<div class="grp">VWAP</div>` +
@@ -325,12 +386,19 @@ const VW_NAMES = {Q: 'Quarterly', Y: 'Yearly', M: 'Monthly', W: 'Weekly'};
     `<div class="sub">Anchor / reset <select id="vwPer">${opt}</select></div>` +
     `<label><input type="checkbox" id="vwB1" ${S.vwap.b1 ? 'checked' : ''}><i style="background:#43a047"></i>Band 1 (\u00b11\u03c3)</label>` +
     `<label><input type="checkbox" id="vwB2" ${S.vwap.b2 ? 'checked' : ''}><i style="background:#42a5f5"></i>Band 2 (\u00b12\u03c3)</label>` +
+    `<hr><div class="grp">Pivot points</div>` +
+    `<label><input type="checkbox" id="pvOn" ${S.pivot.on ? 'checked' : ''}><i style="background:#ffb300"></i>Pivot points</label>` +
+    `<div class="sub">Type <select id="pvType">${pvTypeOpt}</select></div>` +
+    `<div class="sub">Period <select id="pvPer">${pvPerOpt}</select></div>` +
     `<hr><div class="grp">Indicators</div>` +
     rows.map(([id, label, col]) =>
       `<label><input type="checkbox" data-ind="${id}" ${S.ind[id] ? 'checked' : ''}><i style="background:${col}"></i>${label}</label>`).join('');
   const vw = () => { S.vwap.on = $('#vwOn').checked; S.vwap.per = $('#vwPer').value; S.vwap.b1 = $('#vwB1').checked; S.vwap.b2 = $('#vwB2').checked;
     rebuildVwap(); updateLegend(); savePrefs(); };
   ['#vwOn', '#vwPer', '#vwB1', '#vwB2'].forEach(s => $(s).addEventListener('change', vw));
+  const pvChange = () => { S.pivot.on = $('#pvOn').checked; S.pivot.type = $('#pvType').value; S.pivot.per = $('#pvPer').value;
+    rebuildPivots(); updateLegend(); savePrefs(); };
+  ['#pvOn', '#pvType', '#pvPer'].forEach(s => $(s).addEventListener('change', pvChange));
   $$('#indDd input[data-ind]').forEach(cb => cb.addEventListener('change', () => {
     const id = cb.dataset.ind; S.ind[id] = cb.checked;
     if (OVERLAYS[id]) setOverlay(id, cb.checked);
@@ -376,6 +444,7 @@ async function loadData(keepView) {
   sVol.setData(S.bars.map(b => ({time: b.time, value: b.volume, color: b.close >= b.open ? 'rgba(38,166,154,.45)' : 'rgba(239,83,80,.45)'})));
   Object.keys(live).forEach(refreshOverlay);
   rebuildVwap();
+  rebuildPivots();
   rebuildSubs();
   if (n) { const l = S.bars[n - 1], p = S.bars[n - 2] || l, ch = l.close - p.close;
     $('#px').innerHTML = `<span style="color:${ch >= 0 ? UP : DN}">${fmt(l.close)}&nbsp; ${ch >= 0 ? '+' : ''}${fmt(ch)} (${(ch / p.close * 100).toFixed(2)}%)</span>`; }
@@ -405,7 +474,8 @@ function updateLegend(t) {
   const ch = b.close - p.close, col = ch >= 0 ? UP : DN;
   const d = new Date(b.time * 1000).toISOString().slice(0, 10);
   const vw = S.vwap.on ? `<span style="color:#ff9800">VWAP ${VW_NAMES[S.vwap.per]}${S.vwap.b1 ? ' \u00b11\u03c3' : ''}${S.vwap.b2 ? ' \u00b12\u03c3' : ''}</span>` : '';
-  const inds = [vw, ...Object.keys(OVERLAYS).filter(id => S.ind[id]).map(id => `<span style="color:${OVERLAYS[id].colors[0]}">${OVERLAYS[id].label}</span>`)].filter(Boolean).join(' &nbsp; ');
+  const pv = S.pivot.on ? `<span style="color:#ffb300">Pivot ${PIVOT_TYPES[S.pivot.type]} \u00b7 ${PIVOT_PERIODS[S.pivot.per]}</span>` : '';
+  const inds = [vw, pv, ...Object.keys(OVERLAYS).filter(id => S.ind[id]).map(id => `<span style="color:${OVERLAYS[id].colors[0]}">${OVERLAYS[id].label}</span>`)].filter(Boolean).join(' &nbsp; ');
   $('#legend').innerHTML =
     `<div class="t">${S.label} &middot; ${S.tf} <span style="color:var(--mut);font-weight:400">${d}</span></div>` +
     `<div class="v" style="color:${col}">O<b>${fmt(b.open)}</b>H<b>${fmt(b.high)}</b>L<b>${fmt(b.low)}</b>C<b>${fmt(b.close)}</b>` +

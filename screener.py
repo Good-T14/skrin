@@ -16,8 +16,8 @@ import data
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
-SNAP_VERSION = 3   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
-BUILD = "2026-12-18.3"
+SNAP_VERSION = 4   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-19.1"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -287,6 +287,7 @@ def compute_row(d):
             r[f"bu{k}_{per}"] = float(lv + k * ls) if has else np.nan
             r[f"tl{k}_{per}"] = _bars_since(valid & (l <= vw - k * sd), 20)   # low pierced the -k sigma band
             r[f"tu{k}_{per}"] = _bars_since(valid & (h >= vw + k * sd), 20)   # high pierced the +k sigma band
+    r.update(_pivot_columns(d))
     return r
 
 
@@ -359,11 +360,15 @@ def snapshot_info(db):
 def load_snapshot(db):
     conn = data.connect(db)
     try:
-        return pd.read_sql("SELECT * FROM snapshot", conn, parse_dates=["last_date"])
+        df = pd.read_sql("SELECT * FROM snapshot", conn, parse_dates=["last_date"])
     except Exception:  # noqa: BLE001
         return pd.DataFrame()
     finally:
         conn.close()
+    for c in df.columns:                      # a column that is NaN for every stock comes back from SQLite as None
+        if c not in ("symbol", "name", "last_date"):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df
 
 
 # ===================================================================== filters
@@ -649,4 +654,108 @@ def apply_absorption(df, c):
               f"Signal in the last {n} bar{'s' if n > 1 else ''}"]
     if c["ab_ctx"]:
         labels.append(f"After a move of ≥ {c['ab_ctx_pct']:g}% into the bar")
+    return mask, info, labels
+
+
+# ===================================================================== pivot points
+PIVOT_TYPES = {"std": "Standard", "fib": "Fibonacci", "wdy": "Woodie", "cls": "Classic", "cam": "Camarilla", "dm": "DeMark"}
+PIVOT_ABBR = {"std": "Std", "fib": "Fib", "wdy": "Wdy", "cls": "Cls", "cam": "Cam", "dm": "DM"}   # priority order = dict order
+PIVOT_PERIODS = {"D": "Daily", "W": "Weekly", "M": "Monthly"}
+PIVOT_LEVELS = ["P", "R1", "R2", "R3", "S1", "S2", "S3"]
+
+
+def pivot_levels(kind, O, H, L, C):
+    """Pivot levels computed from the previous period's open/high/low/close (scalars or numpy arrays)."""
+    O, H, L, C = (np.asarray(x, dtype=float) for x in (O, H, L, C))
+    R = H - L
+    P = (H + L + C) / 3
+    if kind == "fib":
+        return dict(P=P, R1=P + 0.382 * R, R2=P + 0.618 * R, R3=P + R, S1=P - 0.382 * R, S2=P - 0.618 * R, S3=P - R)
+    if kind == "wdy":
+        p = (H + L + 2 * C) / 4
+        return dict(P=p, R1=2 * p - L, R2=p + R, R3=H + 2 * (p - L), S1=2 * p - H, S2=p - R, S3=L - 2 * (H - p))
+    if kind == "cls":
+        return dict(P=P, R1=2 * P - L, R2=P + R, R3=P + 2 * R, R4=P + 3 * R, S1=2 * P - H, S2=P - R, S3=P - 2 * R, S4=P - 3 * R)
+    if kind == "cam":
+        k = (1.1 / 12, 1.1 / 6, 1.1 / 4, 1.1 / 2)
+        out = dict(P=P)
+        for i in range(4):
+            out[f"R{i + 1}"], out[f"S{i + 1}"] = C + R * k[i], C - R * k[i]
+        return out
+    if kind == "dm":
+        X = np.where(C < O, H + 2 * L + C, np.where(C > O, 2 * H + L + C, H + L + 2 * C))
+        return dict(P=X / 4, R1=X / 2 - L, S1=X / 2 - H)
+    return dict(P=P, R1=2 * P - L, R2=P + R, R3=H + 2 * (P - L), S1=2 * P - H, S2=P - R, S3=L - 2 * (H - P))   # standard
+
+
+def _pivot_columns(d):
+    """For every pivot type x period (daily / weekly / monthly) x level: the level now, and how many bars ago the close
+    crossed up / down through it (the level in force on each bar is the one computed from the previous period)."""
+    o, h, l, c = (d[k].values.astype(float) for k in ("open", "high", "low", "close"))
+    n = len(c)
+    prev_c = np.r_[np.nan, c[:-1]]
+    out = {}
+    with np.errstate(invalid="ignore"):
+        for X in PIVOT_PERIODS:
+            key = np.arange(n) if X == "D" else np.asarray(_period_key(d.index, X))
+            start = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+            grp = np.repeat(np.arange(len(start)), np.diff(np.r_[start, n]))
+            end = np.r_[start[1:] - 1, n - 1]
+            O, H, L, C = o[start], np.maximum.reduceat(h, start), np.minimum.reduceat(l, start), c[end]
+            for t in PIVOT_TYPES:
+                lv = pivot_levels(t, O, H, L, C)
+                for name in PIVOT_LEVELS:
+                    applied = np.r_[np.nan, lv[name][:-1]][grp] if name in lv else np.full(n, np.nan)
+                    prev_l = np.r_[np.nan, applied[:-1]]
+                    ok = np.isfinite(applied) & np.isfinite(prev_l)
+                    out[f"pv_{t}_{X}_{name}"] = float(applied[-1]) if np.isfinite(applied[-1]) else np.nan
+                    out[f"pxu_{t}_{X}_{name}"] = _bars_since(ok & (c > applied) & (prev_c <= prev_l), 20)
+                    out[f"pxd_{t}_{X}_{name}"] = _bars_since(ok & (c < applied) & (prev_c >= prev_l), 20)
+    return out
+
+
+PV_DEFAULTS = dict(pv_types=["std", "fib"], pv_period="W", pv_level="P", pv_event="cross_up", pv_days=3,
+                   pv_still=True, pv_match="any")
+PV_EVENTS = {"cross_up": "Closed above (crossed up)", "cross_down": "Closed below (crossed down)",
+             "above": "Is above", "below": "Is below"}
+
+
+def apply_pivot(df, c):
+    """Pivot-point screen. For every selected pivot type the condition is tested on the same level / period;
+    Standard and Fibonacci come first in the priority order. Returns (mask, info, labels):
+    info has n_match (how many selected types agree), types (their names), recent (bars since the cross)."""
+    c = {**PV_DEFAULTS, **c}
+    types = [t for t in PIVOT_TYPES if t in (c["pv_types"] or [])] or ["std", "fib"]
+    X, lvl, ev, days = c["pv_period"], c["pv_level"], c["pv_event"], int(c["pv_days"])
+    close = df["close"]
+    oks, recs = {}, {}
+    for t in types:
+        pv = df[f"pv_{t}_{X}_{lvl}"]
+        b = pd.Series(np.nan, index=df.index)
+        if ev == "cross_up":
+            b = df[f"pxu_{t}_{X}_{lvl}"]
+            ok = (b <= days) & ((close > pv) if c["pv_still"] else True)
+        elif ev == "cross_down":
+            b = df[f"pxd_{t}_{X}_{lvl}"]
+            ok = (b <= days) & ((close < pv) if c["pv_still"] else True)
+        elif ev == "above":
+            ok = close > pv
+        else:
+            ok = close < pv
+        oks[t] = pd.Series(ok, index=df.index).fillna(False).astype(bool)
+        recs[t] = b.where(oks[t])
+    n_match = sum(oks[t].astype(int) for t in types)
+    mask = (n_match == len(types)) if c["pv_match"] == "all" else (n_match >= 1)
+    names = [[PIVOT_TYPES[t] for t in types if oks[t].iat[i]] for i in range(len(df))]
+    crossed = [" · ".join(f"{PIVOT_ABBR[t]} {int(recs[t].iat[i])}d" for t in types if oks[t].iat[i] and pd.notna(recs[t].iat[i]))
+               for i in range(len(df))]
+    info = pd.DataFrame({"n_match": n_match.values, "types": [" + ".join(x) for x in names], "crossed": crossed,
+                         "recent": pd.concat(list(recs.values()), axis=1).min(axis=1).values}, index=df.index)
+    tl = " / ".join(PIVOT_TYPES[t] for t in types)
+    what = {"cross_up": f"closed above (crossed up through) the {PIVOT_PERIODS[X].lower()} {lvl}" + (f" in the last {days} days" ),
+            "cross_down": f"closed below (crossed down through) the {PIVOT_PERIODS[X].lower()} {lvl} in the last {days} days",
+            "above": f"is above the {PIVOT_PERIODS[X].lower()} {lvl}", "below": f"is below the {PIVOT_PERIODS[X].lower()} {lvl}"}[ev]
+    labels = [f"Price {what}", f"Pivot types: {tl} ({'all must agree' if c['pv_match'] == 'all' else 'any; stocks confirmed by more types rank first'})"]
+    if ev.startswith("cross") and c["pv_still"]:
+        labels.append("and still on that side today")
     return mask, info, labels

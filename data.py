@@ -18,7 +18,7 @@ import pandas as pd
 import ihsg_db as core
 
 HERE = Path(__file__).resolve().parent
-BUILD = "2026-12-18.3"
+BUILD = "2026-12-19.1"
 INDEX_SYM = core.TICKER  # "^JKSE"
 EPOCH = pd.Timestamp("1970-01-01")
 FULL_UNIVERSE_MIN = 300  # fewer than this => the list is only a partial/starter list

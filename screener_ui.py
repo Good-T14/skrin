@@ -14,13 +14,14 @@ import streamlit as st
 import data
 import screener as sc
 
-BUILD = "2026-12-18.3"
+BUILD = "2026-12-19.1"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",
                "scr_sort": "Value traded", "scr_asc": False,
                "vd_pill": None, "vd_search": "", "vd_sort": "Most stretched", **sc.VD_DEFAULTS, **sc.VH_DEFAULTS,
-               "ab_pill": None, "ab_search": "", "ab_sort": "Most recent", **sc.AB_DEFAULTS}
+               "ab_pill": None, "ab_search": "", "ab_sort": "Most recent", **sc.AB_DEFAULTS,
+               "pv_pill": None, "pv_search": "", "pv_sort": "Best match", **sc.PV_DEFAULTS}
 KEEP_KEYS = FILTER_KEYS + list(UI_DEFAULTS) + ["scan_scope", "scan_codes", "preset"]
 N = st.column_config.NumberColumn
 
@@ -40,6 +41,16 @@ VD_PRESETS = {
     "Crossed up prev. year VWAP": dict(vd_q=0, vd_y=0, vh_y="prev", vh_event="cross_up", vh_days=5),
     "Crossed down prev. year VWAP": dict(vd_q=0, vd_y=0, vh_y="prev", vh_event="cross_down", vh_days=5),
     "Reclaimed Q VWAP (prev or 2 back)": dict(vd_q=0, vd_y=0, vh_q="either", vh_event="cross_up", vh_days=10),
+}
+PV_PRESETS = {
+    "Closed above weekly pivot": dict(pv_period="W", pv_level="P", pv_event="cross_up", pv_days=3),
+    "Closed above monthly pivot": dict(pv_period="M", pv_level="P", pv_event="cross_up", pv_days=5),
+    "Closed above daily pivot": dict(pv_period="D", pv_level="P", pv_event="cross_up", pv_days=1),
+    "Above weekly pivot (Std + Fib agree)": dict(pv_period="W", pv_level="P", pv_event="above", pv_match="all"),
+    "Broke weekly R1": dict(pv_period="W", pv_level="R1", pv_event="cross_up", pv_days=3),
+    "Broke monthly R1": dict(pv_period="M", pv_level="R1", pv_event="cross_up", pv_days=5),
+    "Reclaimed weekly S1": dict(pv_period="W", pv_level="S1", pv_event="cross_up", pv_days=3),
+    "Closed below weekly pivot": dict(pv_period="W", pv_level="P", pv_event="cross_down", pv_days=3),
 }
 AB_PRESETS = {
     "Seller absorption (today)": dict(ab_type="seller", ab_days=1),
@@ -109,19 +120,33 @@ def _on_ab_pill():
             st.session_state[k] = val
 
 
+def _on_pv_pill():
+    v = st.session_state.get("pv_pill")
+    if v:
+        for k, val in {**sc.PV_DEFAULTS, **PV_PRESETS[v]}.items():
+            st.session_state[k] = list(val) if isinstance(val, list) else val
+
+
+def reset_pv():
+    for k, v in sc.PV_DEFAULTS.items():
+        st.session_state[k] = list(v) if isinstance(v, list) else v
+    st.session_state["pv_pill"] = None
+
+
 def reset_ab():
     for k, v in sc.AB_DEFAULTS.items():
         st.session_state[k] = v
     st.session_state["ab_pill"] = None
 
 
-def goto_chart(sym, results=None, vwap_period=None):
+def goto_chart(sym, results=None, vwap_period=None, pivot=None):
     """Callback: switch to the chart view on `sym`, remembering the result list for prev/next."""
     st.session_state["cur_sym"] = sym
     st.session_state["sym_box"] = sym
     st.session_state["view"] = "Chart"
     st.session_state["results"] = list(results or [])
     st.session_state["open_vwap"] = vwap_period
+    st.session_state["open_pivot"] = pivot
 
 
 def _ago(ts):
@@ -205,9 +230,9 @@ def _ensure(db, demo, universe):
 
 
 def _status_row(db, demo, universe, info):
-    c0, c1, c2, c3 = st.columns([4.6, 4.4, 1.4, 1.4], vertical_alignment="center")
+    c0, c1, c2, c3 = st.columns([6.2, 3.8, 1.4, 1.4], vertical_alignment="center")
     with c0:
-        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption"], key="scr_mode",
+        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption", "Pivot points"], key="scr_mode",
                              label_visibility="collapsed")
     age_h = (time.time() - info["at"]) / 3600 if info["at"] else 999
     c1.caption(f"**{info['n']:,} stocks** · latest prices **{info['last']}** · calculated {_ago(info['at'])}"
@@ -236,7 +261,7 @@ def _status_row(db, demo, universe, info):
 
 
 # ----------------------------------------------------------- shared pieces
-def _results_block(res, show, cfg, vw_hint, key):
+def _results_block(res, show, cfg, vw_hint, key, pivot_hint=None):
     """Table with row selection + 'open in chart' + CSV."""
     event = st.dataframe(show, hide_index=True, column_config=cfg, on_select="rerun", selection_mode="single-row",
                          key=key, height=min(640, 36 * (len(show) + 1) + 3), **stretch(st.dataframe))
@@ -245,10 +270,10 @@ def _results_block(res, show, cfg, vw_hint, key):
     b1, b2, b3 = st.columns([2.4, 1.6, 6], vertical_alignment="center")
     if sel and sel[0] < len(syms):
         s = syms[sel[0]]
-        b1.button(f"Open {data.label(s)} in chart", type="primary", on_click=goto_chart, args=(s, syms, vw_hint),
+        b1.button(f"Open {data.label(s)} in chart", type="primary", on_click=goto_chart, args=(s, syms, vw_hint, pivot_hint),
                   key=key + "_open", **stretch(st.button))
     else:
-        b1.button("Open first result in chart", type="primary", on_click=goto_chart, args=(syms[0], syms, vw_hint),
+        b1.button("Open first result in chart", type="primary", on_click=goto_chart, args=(syms[0], syms, vw_hint, pivot_hint),
                   key=key + "_open", **stretch(st.button))
     b2.download_button("Download CSV", show.to_csv(index=False).encode(), "idx_screener.csv", "text/csv",
                        key=key + "_csv", **stretch(st.download_button))
@@ -627,6 +652,118 @@ def _absorption(snap):
                "relative to support, resistance and VWAP?) before acting. Not a buy or sell signal.")
 
 
+
+# -------------------------------------------------------------- pivot points
+PV_FORMULAS = """
+| Type | Pivot (P) | Resistance | Support |
+|---|---|---|---|
+| **Standard** | (H + L + C) / 3 | R1 = 2P − L · R2 = P + (H − L) · R3 = H + 2(P − L) | S1 = 2P − H · S2 = P − (H − L) · S3 = L − 2(H − P) |
+| **Fibonacci** | (H + L + C) / 3 | R1/R2/R3 = P + 0.382 / 0.618 / 1.000 × (H − L) | S1/S2/S3 = P − 0.382 / 0.618 / 1.000 × (H − L) |
+| **Woodie** | (H + L + 2C) / 4 | same as Standard, using the Woodie P | same as Standard, using the Woodie P |
+| **Classic** | (H + L + C) / 3 | R1 = 2P − L · R2 = P + (H − L) · R3 = P + 2(H − L) · R4 = P + 3(H − L) | S1 = 2P − H · S2 = P − (H − L) · S3 = P − 2(H − L) · S4 = P − 3(H − L) |
+| **Camarilla** | (H + L + C) / 3 | Rn = C + (H − L) × 1.1 / 12, 6, 4, 2 (n = 1..4) | Sn = C − (H − L) × 1.1 / 12, 6, 4, 2 |
+| **DeMark** | X / 4 | R1 = X / 2 − L | S1 = X / 2 − H |
+
+H, L, C, O = high, low, close and open of the **previous** day / week / month. DeMark: X = H + 2L + C if C < O,
+2H + L + C if C > O, H + L + 2C if C = O. The levels stay fixed for the whole current period.
+"""
+
+
+def _pivot(snap):
+    left, right = st.columns([1, 2.9], gap="medium")
+    with left:
+        h1, h2 = st.columns([1, 1], vertical_alignment="center")
+        h1.markdown("**Pivot points**")
+        h2.button("Reset", on_click=reset_pv, key="pv_reset", icon=":material/restart_alt:", **stretch(st.button))
+        st.pills("Pivot types", list(sc.PIVOT_TYPES), selection_mode="multi", key="pv_types",
+                 format_func=sc.PIVOT_TYPES.get,
+                 help="Standard and Fibonacci are selected by default and always rank first. Add more types to see "
+                      "where they agree.")
+        st.segmented_control("Pivot period", list(sc.PIVOT_PERIODS), key="pv_period", format_func=sc.PIVOT_PERIODS.get,
+                             help="The pivot is calculated from the previous day / week / month.")
+        st.selectbox("Level", sc.PIVOT_LEVELS, key="pv_level",
+                     help="P = the pivot point itself, R = resistance above it, S = support below it. "
+                          "DeMark only has P, R1 and S1.")
+        st.selectbox("Condition", list(sc.PV_EVENTS), format_func=sc.PV_EVENTS.get, key="pv_event")
+        if st.session_state["pv_event"].startswith("cross"):
+            st.slider("Within the last N trading days", 1, 20, key="pv_days")
+            st.checkbox("Still on that side today", key="pv_still",
+                        help="Hides stocks that crossed and then fell back through the level.")
+        if len(st.session_state.get("pv_types") or []) > 1:
+            st.radio("When several types are selected", ["any", "all"], key="pv_match",
+                     format_func=lambda x: "Any (best-confirmed first)" if x == "any" else "All must agree")
+        with st.expander("Liquidity & extra filters"):
+            st.select_slider("Min. avg traded value (Rp bn / day)", VALUE_OPTS, key="f_min_value_bn")
+            st.number_input("Min. price (Rp)", min_value=0, step=10, key="f_min_price")
+            st.slider("Hide stocks not traded for N days", 1, 30, key="f_active_days")
+            st.slider("RSI (14)", 0, 100, key="f_rsi")
+            st.slider("Relative volume at least (×)", 0.0, 5.0, step=0.1, key="f_rvol_min")
+    with right:
+        st.pills("Quick screens", list(PV_PRESETS), key="pv_pill", on_change=_on_pv_pill)
+        c1, c2, c3 = st.columns([3, 2, 1.4], vertical_alignment="bottom")
+        c1.text_input("Search", key="pv_search", placeholder="Code or company name", label_visibility="collapsed")
+        c2.selectbox("Sort by", ["Best match", "Most recent cross", "Distance from level", "Value traded", "RVOL"],
+                     key="pv_sort", label_visibility="collapsed")
+        with c3:
+            with st.popover("Formulas", **stretch(st.popover)):
+                st.markdown(PV_FORMULAS)
+
+        base_f = {k: st.session_state["f_" + k] for k in ("min_value_bn", "min_price", "active_days", "rsi", "rvol_min")}
+        base_mask, _ = sc.apply_filters(snap, base_f)
+        base = snap[base_mask]
+        cfg_pv = {k: st.session_state.get(k, v) for k, v in sc.PV_DEFAULTS.items()}
+        mask, info, labels = sc.apply_pivot(base, cfg_pv)
+        types = [t for t in sc.PIVOT_TYPES if t in (cfg_pv["pv_types"] or [])] or ["std", "fib"]
+        X, lvl = cfg_pv["pv_period"], cfg_pv["pv_level"]
+        same = [sc.PIVOT_TYPES[t] for t in types if t in ("std", "fib", "cls", "cam")]
+        if lvl == "P" and len(same) > 1:
+            st.info(f"{' and '.join(same)} use the same pivot point, (H + L + C) / 3, so they always agree on **P**. "
+                    "They differ on R1, R2, S1 and so on: pick one of those levels to see where Standard and "
+                    "Fibonacci disagree. Woodie and DeMark have a different P.")
+        res = _search(base[mask], st.session_state["pv_search"])
+        inf = info.loc[res.index]
+        dist = pd.concat([(res["close"] / res[f"pv_{t}_{X}_{lvl}"] - 1) * 100 for t in types], axis=1).abs().min(axis=1)
+        keyf = inf.assign(_dist=dist, _val=res["value20_bn"], _rv=res["rvol"], _neg=-inf["n_match"])
+        order = {"Best match": (["_neg", "recent", "_val"], [True, True, False]),
+                 "Most recent cross": (["recent", "_neg"], [True, True]),
+                 "Distance from level": (["_dist"], [True]), "Value traded": (["_val"], [False]),
+                 "RVOL": (["_rv"], [False])}[st.session_state["pv_sort"]]
+        idx = keyf.sort_values(order[0], ascending=order[1], na_position="last").index
+        res, inf = res.loc[idx], inf.loc[idx]
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Stocks matching", f"{len(res):,}", f"of {len(base):,} liquid stocks", delta_color="off")
+        m2.metric("Confirmed by all selected types", f"{int((inf['n_match'] == len(types)).sum())}" if len(res) else "0")
+        m3.metric("Median 1D %", f"{res['chg_1d'].median():.2f}" if len(res) else "n/a")
+        st.caption("Rule: " + "  ·  ".join(labels))
+        if res.empty:
+            st.warning("No stock matches. Try a longer look-back, switch off 'Still on that side today', pick the "
+                       "weekly or monthly period, or choose 'Any' when several types are selected.")
+            return
+        cols = {"Symbol": res["symbol"].str.replace(".JK", "", regex=False), "Name": res["name"], "Close": res["close"],
+                "Matched": inf["types"].values, "Crossed": inf["crossed"].values}
+        cfg = {"Close": N(format="%.0f")}
+        for t in types:
+            ab = sc.PIVOT_ABBR[t]
+            lv = res[f"pv_{t}_{X}_{lvl}"]
+            cols[f"{ab} {lvl}"] = lv.values
+            cols[f"vs {ab} {lvl} %"] = ((res["close"] / lv - 1) * 100).values
+            cfg[f"{ab} {lvl}"] = N(format="%.0f", help=f"{sc.PIVOT_TYPES[t]} {sc.PIVOT_PERIODS[X].lower()} {lvl}")
+            cfg[f"vs {ab} {lvl} %"] = N(format="%.1f", help="Distance of the close from the level (+ = above)")
+            if lvl != "R1" and f"pv_{t}_{X}_R1" in res:
+                cols[f"{ab} R1"] = res[f"pv_{t}_{X}_R1"].values
+                cfg[f"{ab} R1"] = N(format="%.0f")
+            if lvl != "S1" and f"pv_{t}_{X}_S1" in res:
+                cols[f"{ab} S1"] = res[f"pv_{t}_{X}_S1"].values
+                cfg[f"{ab} S1"] = N(format="%.0f")
+        cols["RSI"], cols["RVOL"], cols["1D %"], cols["Value Rp bn/d"] = res["rsi"].values, res["rvol"].values, res["chg_1d"].values, res["value20_bn"].values
+        cfg.update({"RSI": N(format="%.0f"), "RVOL": N(format="%.1f"), "1D %": N(format="%.1f"), "Value Rp bn/d": N(format="%.1f")})
+        show = pd.DataFrame(cols).reset_index(drop=True)
+        _results_block(res, show, cfg, None, "pv_table", pivot_hint={"type": types[0], "per": X})
+    st.caption("Pivot levels are calculated from the previous period's open, high, low and close on daily Yahoo data. "
+               "A close above the pivot is a bullish bias signal, not a guarantee: confirm on the chart. Not a buy or sell signal.")
+
+
 # -------------------------------------------------------------------- page
 def render(db, demo, names):
     universe = list(names.keys())
@@ -640,5 +777,7 @@ def render(db, demo, names):
         _vwap_dev(snap)
     elif mode == "Absorption":
         _absorption(snap)
+    elif mode == "Pivot points":
+        _pivot(snap)
     else:
         _general(snap)

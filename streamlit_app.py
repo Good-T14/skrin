@@ -19,7 +19,7 @@ import data
 import screener
 import screener_ui as sui
 
-BUILD = "2026-12-18.3"
+BUILD = "2026-12-19.1"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"
@@ -114,11 +114,13 @@ if "cur_sym" not in st.session_state:
 st.session_state.setdefault("view", "Chart")
 st.session_state.setdefault("results", [])
 st.session_state.setdefault("open_vwap", None)
+st.session_state.setdefault("open_pivot", None)
 
 
 def _on_sym():
     st.session_state["cur_sym"] = st.session_state["sym_box"]
     st.session_state["open_vwap"] = None
+    st.session_state["open_pivot"] = None
 
 
 def _step(d):
@@ -175,13 +177,15 @@ with top[4]:
             "Click a drawing to select it; drag to move.\n"
             "- `Del` deletes, `Esc` cancels, `Ctrl+Z` undoes. *Magnet* snaps to open/high/low/close.\n"
             "- **Indicators** menu: VWAP (restarts every quarter/year/month/week, ±1σ and ±2σ bands), "
-            "moving averages, Bollinger, RSI, MACD.\n"
+            "pivot points (6 types), moving averages, Bollinger, RSI, MACD.\n"
             "- Drawings and settings are saved in your browser for each stock.\n\n"
-            "**Screener** (three modes)\n"
+            "**Screener** (four modes)\n"
             "- *Screener*: filters on the left, results on the right, four table views.\n"
             "- *VWAP deviation*: quarterly / yearly VWAP at −1σ, −2σ, −3σ, plus crosses of the previous "
             "periods' VWAP (up to 2 back).\n"
             "- *Absorption*: heavy volume + small or neutral candle + flattening RSI.\n"
+            "- *Pivot points*: stocks that recently closed above (or below) a Standard / Fibonacci / Woodie / "
+            "Classic / Camarilla / DeMark pivot level, daily, weekly or monthly.\n"
             "- Open any result in the chart and step through the results with ◀ ▶.")
 
 # ---------------------------------------------------------------- screener view
@@ -231,6 +235,9 @@ if not payload["bars"]["D"]:
     st.stop()
 if st.session_state.get("open_vwap"):          # opened from a VWAP screen: show the same anchor
     payload = dict(payload, vwap_per=st.session_state["open_vwap"])
+
+if st.session_state.get("open_pivot"):         # opened from a pivot screen: show the same pivot type and period
+    payload = dict(payload, pivot=st.session_state["open_pivot"])
 
 html, lib = page_template()
 data_js = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
