@@ -14,14 +14,14 @@ import streamlit as st
 import data
 import screener as sc
 
-BUILD = "2026-12-22.1"
+BUILD = "2026-12-26.1"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",
                "scr_sort": "Value traded", "scr_asc": False,
                "vd_pill": None, "vd_search": "", "vd_sort": "Most stretched", **sc.VD_DEFAULTS, **sc.VH_DEFAULTS,
                "ab_pill": None, "ab_search": "", "ab_sort": "Most recent", **sc.AB_DEFAULTS,
-               "pv_pill": None, "pv_search": "", "pv_sort": "Best match", **sc.PV_DEFAULTS}
+               "vp_per": "Q", "vp_ref": "previous", "vp_cond": "above_vah", "vp_days": 5, "vp_tol": 2.0, "pv_pill": None, "pv_search": "", "pv_sort": "Best match", **sc.PV_DEFAULTS}
 KEEP_KEYS = FILTER_KEYS + list(UI_DEFAULTS) + ["scan_scope", "scan_codes", "preset"]
 N = st.column_config.NumberColumn
 
@@ -235,13 +235,13 @@ def _ensure(db, demo, universe):
 
 
 def _status_row(db, demo, universe, info):
-    c0, c1, c2, c3 = st.columns([6.2, 3.8, 1.4, 1.4], vertical_alignment="center")
+    c0, c1, c2, c3 = st.columns([7.6, 2.8, 1.3, 1.3], vertical_alignment="center")
     with c0:
-        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption", "Pivot points"], key="scr_mode",
+        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption", "Pivot points", "Volume profile"], key="scr_mode",
                              label_visibility="collapsed")
     age_h = (time.time() - info["at"]) / 3600 if info["at"] else 999
     c1.caption(f"**{info['n']:,} stocks** · latest prices **{info['last']}** · calculated {_ago(info['at'])}"
-               + ("  ·  ⚠️ over a day old: press *Update data*" if age_h > 20 else ""))
+               + ("  ·  over a day old: press *Update data*" if age_h > 20 else ""))
     with c2:
         with st.popover("Scan options", **stretch(st.popover)):
             st.radio("Which stocks to update", ["all", "codes"], key="scan_scope",
@@ -446,6 +446,10 @@ def _vwap_dev(snap):
         st.selectbox("Rule", list(sc.VD_RULES), format_func=sc.VD_RULES.get, key="vd_rule")
         if st.session_state["vd_rule"] in ("touch", "bounce", "cross_up", "cross_down"):
             st.slider("Look back (trading days)", 1, 20, key="vd_days")
+        if st.session_state["vd_rule"] in ("touch", "bounce"):
+            st.segmented_control("Approached from", ["any", "down", "up"], key="vd_from",
+                                 format_func={"any": "Any", "down": "Downtrend", "up": "Uptrend"}.get)
+            st.slider("Trend window (bars before the touch)", 3, 30, key="vd_trend")
         if st.session_state.get("vd_q") and st.session_state.get("vd_y"):
             st.radio("When both are set", ["all", "any"], key="vd_combine", horizontal=True,
                      format_func=lambda x: "Match both" if x == "all" else "Match either")
@@ -484,6 +488,7 @@ def _vwap_dev(snap):
         base = snap[base_mask]
         cfg_vd = _vd_config()
         cfg_vd["vd_side"] = cfg_vd["vd_side"] or "below"
+        cfg_vd["vd_from"] = cfg_vd["vd_from"] or "any"
         cfg_vh = {k: st.session_state.get(k) or sc.VH_DEFAULTS[k] for k in sc.VH_DEFAULTS}
         dev_mask, labels = sc.apply_vwap_dev(base, cfg_vd)
         hist_mask, hlabels, rec = sc.apply_vwap_hist(base, cfg_vh)
@@ -772,6 +777,39 @@ def _pivot(snap):
                "A close above the pivot is a bullish bias signal, not a guarantee: confirm on the chart. Not a buy or sell signal.")
 
 
+def _volume_profile(snap):
+    left, right = st.columns([1, 2.9], gap="medium")
+    with left:
+        st.markdown("**Volume profile**")
+        st.selectbox("Period", ["Q", "M"], key="vp_per", format_func=sc.PERIODS.get)
+        st.selectbox("Profile", ["previous", "current"], key="vp_ref",
+                     format_func={"previous": "Previous period", "current": "Current period to date"}.get)
+        st.selectbox("Condition", list(sc.VP_CONDS), key="vp_cond", format_func=sc.VP_CONDS.get)
+        s = st.session_state
+        if s["vp_cond"].startswith(("up_", "dn_")):
+            st.slider("Within the last N days", 1, 20, key="vp_days")
+        if s["vp_cond"] == "near_poc":
+            st.slider("Distance from POC (%)", 0.5, 10.0, step=0.5, key="vp_tol")
+        st.select_slider("Min. traded value (Rp bn / day)", VALUE_OPTS, key="f_min_value_bn")
+        st.number_input("Min. price (Rp)", min_value=0, step=10, key="f_min_price")
+    with right:
+        base = snap[sc.apply_filters(snap, {k: st.session_state["f_" + k] for k in ("min_value_bn", "min_price", "active_days")})[0]]
+        P, ref = s["vp_per"], s["vp_ref"]
+        res = base[sc.apply_vp(base, P, ref, s["vp_cond"], s["vp_days"], s["vp_tol"])].sort_values("value20_bn", ascending=False)
+        st.caption(f"{len(res)} of {len(base)} liquid stocks")
+        if res.empty:
+            st.info("No matches.")
+            return
+        pre = ("vp" if ref == "current" else "pvp") + P
+        show = pd.DataFrame({"Symbol": res["symbol"].str.replace(".JK", "", regex=False), "Name": res["name"],
+                             "Close": res["close"], "POC": res[f"{pre}_poc"], "VAH": res[f"{pre}_vah"], "VAL": res[f"{pre}_val"],
+                             "vs POC %": (res["close"] / res[f"{pre}_poc"] - 1) * 100, "RSI": res["rsi"],
+                             "RVOL": res["rvol"], "Value Rp bn/d": res["value20_bn"]}).reset_index(drop=True)
+        cfg = {k: N(format="%.0f") for k in ("Close", "POC", "VAH", "VAL", "RSI")}
+        cfg.update({k: N(format="%.1f") for k in ("vs POC %", "RVOL", "Value Rp bn/d")})
+        _results_block(res, show, cfg, None, "vp_table")
+
+
 # -------------------------------------------------------------------- page
 def render(db, demo, names):
     universe = list(names.keys())
@@ -785,6 +823,8 @@ def render(db, demo, names):
         _vwap_dev(snap)
     elif mode == "Absorption":
         _absorption(snap)
+    elif mode == "Volume profile":
+        _volume_profile(snap)
     elif mode == "Pivot points":
         _pivot(snap)
     else:

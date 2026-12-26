@@ -16,8 +16,8 @@ import data
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
-SNAP_VERSION = 5   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
-BUILD = "2026-12-22.1"
+SNAP_VERSION = 6   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-26.1"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -293,6 +293,12 @@ def compute_row(d):
                 r[f"cxu_{tag}{k}_{per}"] = _bars_since((c > band) & (prev_c <= pb) & both, 20)
                 r[f"cxd_{tag}{k}_{per}"] = _bars_since((c < band) & (prev_c >= pb) & both, 20)
     r.update(_pivot_columns(d))
+    for i in range(52):
+        r[f"cl_b{i}"] = at(c, i)
+    for P in ("Q", "M"):                                   # volume profile: current and previous period
+        key = _period_key(d.index, P)
+        for pre, k in (("vp", key[-1]), ("pvp", key[-1] - 1)):
+            r.update(zip((f"{pre}{P}_poc", f"{pre}{P}_vah", f"{pre}{P}_val"), _profile(d[key == k])))
     return r
 
 
@@ -501,7 +507,7 @@ def zone_label(z):
     return pd.cut(z, [-np.inf, -3, -2, -1, 0, 1, 2, 3, np.inf], labels=ZONE_LABELS, right=True).astype(object).fillna("n/a")
 
 
-VD_DEFAULTS = dict(vd_side="below", vd_q=1, vd_y=0, vd_rule="beyond", vd_days=5, vd_combine="all", vd_minbars=10)
+VD_DEFAULTS = dict(vd_from="any", vd_trend=10, vd_side="below", vd_q=1, vd_y=0, vd_rule="beyond", vd_days=5, vd_combine="all", vd_minbars=10)
 VD_RULES = {
     "beyond": "Closes at or beyond the band",
     "zone": "Closes inside that band zone only",
@@ -510,6 +516,54 @@ VD_RULES = {
     "cross_up": "Closed up through the band",
     "cross_down": "Closed down through the band",
 }
+
+
+def _profile(seg, bins=40):
+    """(POC, VAH, VAL) of daily bars, volume spread over each bar's range; 70% value area."""
+    if len(seg) < 3 or seg["volume"].sum() <= 0:
+        return np.nan, np.nan, np.nan
+    lo, hi = seg["low"].min(), seg["high"].max()
+    step = (hi - lo) / bins or 1.0
+    edges = lo + step * np.arange(bins + 1)
+    l, h, v = seg["low"].values[:, None], seg["high"].values[:, None], seg["volume"].values.astype(float)
+    over = np.clip(np.minimum(h, edges[1:]) - np.maximum(l, edges[:-1]), 0, None)
+    flat = (h - l)[:, 0] <= 0
+    over[flat, np.clip(((l[flat, 0] - lo) / step).astype(int), 0, bins - 1)] = 1
+    tot = (over / over.sum(axis=1, keepdims=True).clip(1e-12) * v[:, None]).sum(axis=0)
+    a = z = int(tot.argmax())
+    poc, acc = lo + (a + 0.5) * step, tot[a]
+    while acc < 0.7 * tot.sum() and (a > 0 or z < bins - 1):
+        down, up = (tot[a - 1] if a > 0 else -1), (tot[z + 1] if z < bins - 1 else -1)
+        if up >= down:
+            z += 1; acc += tot[z]
+        else:
+            a -= 1; acc += tot[a]
+    return poc, lo + (z + 1) * step, lo + a * step
+
+
+VP_CONDS = {"above_vah": "Above value area", "below_val": "Below value area", "inside": "Inside value area",
+            "near_poc": "Near POC", "up_vah": "Crossed up VAH", "up_poc": "Crossed up POC",
+            "up_val": "Crossed back up into value (VAL)", "dn_val": "Crossed down VAL"}
+
+
+def apply_vp(df, P, ref, cond, days=5, tol=2.0):
+    pre = ("vp" if ref == "current" else "pvp") + P
+    poc, vah, val = df[f"{pre}_poc"], df[f"{pre}_vah"], df[f"{pre}_val"]
+    c = df["close"]
+    if cond == "above_vah":
+        return c > vah
+    if cond == "below_val":
+        return c < val
+    if cond == "inside":
+        return (c >= val) & (c <= vah)
+    if cond == "near_poc":
+        return (c / poc - 1).abs() * 100 <= tol
+    level = {"up_vah": vah, "up_poc": poc, "up_val": val, "dn_val": val}[cond]
+    sign = -1 if cond == "dn_val" else 1
+    hit = pd.Series(False, index=df.index)
+    for i in range(days):
+        hit |= ((df[f"cl_b{i}"] - level) * sign > 0) & ((df[f"cl_b{i + 1}"] - level) * sign <= 0)
+    return hit & ((c - level) * sign > 0)
 
 
 def apply_vwap_dev(df, c):
@@ -540,6 +594,13 @@ def apply_vwap_dev(df, c):
             cond, txt = touch, f"{'low' if below else 'high'} touched {sym}{k}σ in the last {c['vd_days']} days"
         else:
             cond, txt = touch & (zs < k), f"touched {sym}{k}σ in the last {c['vd_days']} days and closed back inside"
+        if rule in ("touch", "bounce") and c["vd_from"] != "any":
+            closes = df[[f"cl_b{i}" for i in range(52)]].to_numpy(float)
+            row = np.arange(len(df))
+            at_i = np.nan_to_num(df[f"{'tl' if below else 'tu'}{k}_{P}"].to_numpy(float)).astype(int) + 1
+            move = closes[row, at_i] - closes[row, np.minimum(at_i + int(c["vd_trend"]), 51)]
+            cond = cond & pd.Series(move < 0 if c["vd_from"] == "down" else move > 0, index=df.index)
+            txt += f", approached from a {c['vd_from']}trend ({c['vd_trend']}-bar move)"
         cond = cond & (df[f"nb_{P}"] >= c["vd_minbars"])
         conds.append(cond.fillna(False).astype(bool))
         labels.append(f"{PERIODS[P]} VWAP: {txt}")

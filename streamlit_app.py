@@ -19,7 +19,7 @@ import data
 import screener
 import screener_ui as sui
 
-BUILD = "2026-12-22.1"
+BUILD = "2026-12-26.1"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"
@@ -45,13 +45,20 @@ def _stale_files():
 
 _stale = _stale_files()
 
-st.set_page_config(page_title="IHSG Chart & Screener", page_icon="📈", layout="wide",
+st.set_page_config(page_title="IHSG Chart & Screener", layout="wide",
                    initial_sidebar_state="collapsed")
 if _stale:
     st.error("Some files in your repository are from an older version of the app: **" + ", ".join(_stale) + "**. "
              "Copy them from the latest zip, commit, then reboot the app (Manage app → Reboot).")
     st.stop()
 stretch = sui.stretch
+st.markdown("""<style>
+h1,h2,h3,h4,h5{font-weight:600;letter-spacing:-0.01em}
+button,[data-baseweb=select]>div,[data-testid=stExpander] details,input{border-radius:4px !important;box-shadow:none !important}
+[data-testid=stExpander] details{border-color:#2a2e39}
+[data-testid=stMetric]{border-left:2px solid #2a2e39;padding-left:10px}
+[data-testid=stMetricValue]{font-size:1.35rem}
+</style>""", unsafe_allow_html=True)
 st.markdown(
     "<style>.block-container{padding:3.2rem 0.8rem 0 0.8rem !important}footer{visibility:hidden}"
     "div[data-testid=stSegmentedControl] button{padding:0.35rem 1.1rem}</style>", unsafe_allow_html=True)
