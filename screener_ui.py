@@ -14,7 +14,7 @@ import streamlit as st
 import data
 import screener as sc
 
-BUILD = "2026-12-19.1"
+BUILD = "2026-12-22.1"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",
@@ -52,6 +52,11 @@ PV_PRESETS = {
     "Reclaimed weekly S1": dict(pv_period="W", pv_level="S1", pv_event="cross_up", pv_days=3),
     "Closed below weekly pivot": dict(pv_period="W", pv_level="P", pv_event="cross_down", pv_days=3),
 }
+VD_PRESETS.update({
+    "Crossed up through −1σ (quarterly)": dict(vd_side="below", vd_q=1, vd_y=0, vd_rule="cross_up"),
+    "Crossed up through −2σ (quarterly)": dict(vd_side="below", vd_q=2, vd_y=0, vd_rule="cross_up"),
+    "Crossed up through +1σ (quarterly)": dict(vd_side="above", vd_q=1, vd_y=0, vd_rule="cross_up"),
+})
 AB_PRESETS = {
     "Seller absorption (today)": dict(ab_type="seller", ab_days=1),
     "Buyer absorption (today)": dict(ab_type="buyer", ab_days=1),
@@ -439,7 +444,7 @@ def _vwap_dev(snap):
         st.segmented_control("Yearly VWAP", [0, 1, 2, 3], key="vd_y", format_func=lvl,
                              help="Yearly VWAP restarts on 1 January.")
         st.selectbox("Rule", list(sc.VD_RULES), format_func=sc.VD_RULES.get, key="vd_rule")
-        if st.session_state["vd_rule"] in ("touch", "bounce"):
+        if st.session_state["vd_rule"] in ("touch", "bounce", "cross_up", "cross_down"):
             st.slider("Look back (trading days)", 1, 20, key="vd_days")
         if st.session_state.get("vd_q") and st.session_state.get("vd_y"):
             st.radio("When both are set", ["all", "any"], key="vd_combine", horizontal=True,
@@ -534,6 +539,9 @@ def _vwap_dev(snap):
                     cols[f"{sg}{k}σ {P}"] = res[f"{bp}{k}_{P}"]
                     cfg[f"{sg}{k}σ {P}"] = N(format="%.0f", help=f"{sc.PERIODS[P]} VWAP {sg}{k}σ band price")
                 cols[f"Days {P}"] = res[f"nb_{P}"]
+                k, rule = cfg_vd[f"vd_{P.lower()}"], cfg_vd["vd_rule"]
+                if k and rule.startswith("cross"):
+                    cols[f"Crossed {P} (days ago)"] = res[f"cx{'u' if rule == 'cross_up' else 'd'}_{'l' if below else 'u'}{k}_{P}"]
                 cfg[f"Days {P}"] = N(format="%.0f", help="Trading days since this VWAP restarted")
             if P in hist_P:
                 for k, nm in ((1, "Prev"), (2, "2-ago")):

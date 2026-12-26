@@ -16,8 +16,8 @@ import data
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
-SNAP_VERSION = 4   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
-BUILD = "2026-12-19.1"
+SNAP_VERSION = 5   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-22.1"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -287,6 +287,11 @@ def compute_row(d):
             r[f"bu{k}_{per}"] = float(lv + k * ls) if has else np.nan
             r[f"tl{k}_{per}"] = _bars_since(valid & (l <= vw - k * sd), 20)   # low pierced the -k sigma band
             r[f"tu{k}_{per}"] = _bars_since(valid & (h >= vw + k * sd), 20)   # high pierced the +k sigma band
+            both = valid & valid.shift(1, fill_value=False) & (kser == kser.shift(1))
+            for tag, band in (("l", vw - k * sd), ("u", vw + k * sd)):
+                pb = band.shift(1)
+                r[f"cxu_{tag}{k}_{per}"] = _bars_since((c > band) & (prev_c <= pb) & both, 20)
+                r[f"cxd_{tag}{k}_{per}"] = _bars_since((c < band) & (prev_c >= pb) & both, 20)
     r.update(_pivot_columns(d))
     return r
 
@@ -502,6 +507,8 @@ VD_RULES = {
     "zone": "Closes inside that band zone only",
     "touch": "Touched the band recently (intraday)",
     "bounce": "Touched the band recently, closed back inside",
+    "cross_up": "Closed up through the band",
+    "cross_down": "Closed down through the band",
 }
 
 
@@ -523,6 +530,12 @@ def apply_vwap_dev(df, c):
         elif rule == "zone":
             cond = (zs >= k) & (zs < k + 1) if k < 3 else zs >= 3
             txt = f"closes between {sym}{k}σ and {sym}{k + 1}σ" if k < 3 else "closes beyond −3σ" if below else "closes beyond +3σ"
+        elif rule in ("cross_up", "cross_down"):
+            up = rule == "cross_up"
+            b = df[f"cx{'u' if up else 'd'}_{'l' if below else 'u'}{k}_{P}"]
+            z = df[f"z_{P}"]
+            cond = (b <= c["vd_days"]) & ((z > sgn * k) if up else (z < sgn * k))
+            txt = f"closed {'up' if up else 'down'} through {sym}{k}σ in the last {c['vd_days']} days and is still there"
         elif rule == "touch":
             cond, txt = touch, f"{'low' if below else 'high'} touched {sym}{k}σ in the last {c['vd_days']} days"
         else:

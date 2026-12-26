@@ -19,7 +19,7 @@ import data
 import screener
 import screener_ui as sui
 
-BUILD = "2026-12-19.1"
+BUILD = "2026-12-22.1"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"

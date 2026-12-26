@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
-<!-- BUILD:2026-12-19.1 -->
+<!-- BUILD:2026-12-22.1 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>IHSG - Chart</title>
@@ -158,6 +158,7 @@ const S = {
   ind: {sma20:false, sma50:false, sma200:false, ema20:false, bb:false, vol:true, rsi:false, macd:false},
   vwap: {on: true, per: 'Q', b1: true, b2: true},
   pivot: {on: false, type: 'std', per: 'W'},
+  frvp: {on: false, mode: 'auto', n: 10},
   sym: '^JKSE', label: 'IHSG', name: 'IDX Composite', dec: 2,
   hist: [],
 };
@@ -165,9 +166,9 @@ const INDEX = '^JKSE', PREF_KEY = 'ihsg_prefs_v1';
 if (EMB) { S.sym = window.IHSG_DATA.symbol; S.label = window.IHSG_DATA.label; }
 function loadPrefs() { try { const p = JSON.parse(localStorage.getItem(PREF_KEY) || '{}');
   if (p.tf) S.tf = p.tf; if (p.type) S.type = p.type;
-  if (p.ind) Object.assign(S.ind, p.ind); if (p.vwap) Object.assign(S.vwap, p.vwap); if (p.pivot) Object.assign(S.pivot, p.pivot);
+  if (p.ind) Object.assign(S.ind, p.ind); if (p.vwap) Object.assign(S.vwap, p.vwap); if (p.pivot) Object.assign(S.pivot, p.pivot); if (p.frvp) Object.assign(S.frvp, p.frvp);
   S.log = !!p.log; S.magnet = !!p.magnet; if (!EMB && p.sym) S.sym = p.sym; } catch (e) {} }
-function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({tf: S.tf, type: S.type, ind: S.ind, vwap: S.vwap, pivot: S.pivot, log: S.log, magnet: S.magnet, sym: S.sym})); } catch (e) {} }
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({tf: S.tf, type: S.type, ind: S.ind, vwap: S.vwap, pivot: S.pivot, frvp: S.frvp, log: S.log, magnet: S.magnet, sym: S.sym})); } catch (e) {} }
 loadPrefs();
 if (EMB && window.IHSG_DATA.vwap_per) { S.vwap.on = true; S.vwap.per = window.IHSG_DATA.vwap_per; }   // opened from a VWAP screen
 if (EMB && window.IHSG_DATA.pivot) { S.pivot.on = true; Object.assign(S.pivot, window.IHSG_DATA.pivot); }   // opened from a pivot screen
@@ -371,6 +372,66 @@ function rebuildPivots() {
   });
 }
 
+/* ------------------------------------------------ Auto fixed-range volume profile */
+let FR = null;
+function swingRange(b, N) {
+  let hi = -1, lo = -1;
+  for (let i = b.length - 1 - N; i >= N && (hi < 0 || lo < 0); i--) {
+    const w = b.slice(i - N, i + N + 1);
+    if (hi < 0 && b[i].high >= Math.max(...w.map(x => x.high))) hi = i;
+    if (lo < 0 && b[i].low <= Math.min(...w.map(x => x.low))) lo = i;
+  }
+  if (hi < 0 || lo < 0 || hi === lo) return null;
+  return {from: Math.min(hi, lo), to: Math.max(hi, lo), kind: lo < hi ? 'Swing low \u2192 high' : 'Swing high \u2192 low'};
+}
+function sidewaysRange(b, onlyCurrent) {
+  const n = b.length, tr = i => Math.max(b[i].high - b[i].low, Math.abs(b[i].high - b[i - 1].close), Math.abs(b[i].low - b[i - 1].close));
+  for (let end = n - 1; end >= Math.max(30, onlyCurrent ? n - 1 : n - 250); end--) {
+    let atr = 0; for (let i = end - 13; i <= end; i++) atr += tr(i) / 14;
+    let h = -Infinity, l = Infinity, s = end;
+    for (; s >= 0; s--) { const nh = Math.max(h, b[s].high), nl = Math.min(l, b[s].low); if (nh - nl > 5 * atr) break; h = nh; l = nl; }
+    if (end - s >= 20) return {from: s + 1, to: end, kind: 'Sideways'};
+  }
+  return null;
+}
+function rebuildFrvp() {
+  FR = null;
+  const b = S.bars, c = S.frvp;
+  if (!c.on || b.length < 40) return;
+  const r = c.mode === 'swing' ? swingRange(b, c.n) : c.mode === 'side' ? sidewaysRange(b, false) : (sidewaysRange(b, true) || swingRange(b, c.n));
+  if (!r) { toast('No ' + (c.mode === 'side' ? 'sideways range' : 'swing pair') + ' found for this chart.'); return; }
+  const seg = b.slice(r.from, r.to + 1), lo = Math.min(...seg.map(x => x.low)), hi = Math.max(...seg.map(x => x.high));
+  const N = 40, step = (hi - lo) / N || 1, up = Array(N).fill(0), dn = Array(N).fill(0), noVol = !seg.some(x => x.volume > 0);
+  seg.forEach(x => {
+    const v = noVol ? 1 : x.volume, range = x.high - x.low, arr = x.close >= x.open ? up : dn;
+    if (range <= 0) { arr[Math.min(N - 1, Math.floor((x.close - lo) / step))] += v; return; }
+    for (let k = 0; k < N; k++) { const o = Math.min(x.high, lo + (k + 1) * step) - Math.max(x.low, lo + k * step); if (o > 0) arr[k] += v * o / range; }
+  });
+  const tot = up.map((u, k) => u + dn[k]), all = tot.reduce((a, x) => a + x, 0), poc = tot.indexOf(Math.max(...tot));
+  let a = poc, z = poc, acc = tot[poc];
+  while (acc < 0.7 * all && (a > 0 || z < N - 1)) { const below = a > 0 ? tot[a - 1] : -1, above = z < N - 1 ? tot[z + 1] : -1; if (above >= below) acc += tot[++z]; else acc += tot[--a]; }
+  FR = {...r, lo, hi, step, up, dn, tot, a, z, noVol, max: tot[poc], poc: lo + (poc + .5) * step, vah: lo + (z + 1) * step, val: lo + a * step};
+}
+function drawFrvp(W) {
+  if (!FR) return;
+  const x0 = xOf(S.T[FR.from]), x1 = xOf(S.T[FR.to]), yh = yOf(FR.hi), yl = yOf(FR.lo);
+  if ([x0, x1, yh, yl].some(v => v == null)) return;
+  const wmax = Math.max(60, Math.min(260, (x1 - x0) * .6));
+  ctx.setLineDash([]); ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(120,123,134,.6)'; ctx.strokeRect(x0, yh, x1 - x0, yl - yh);
+  FR.tot.forEach((t, k) => {
+    const y1 = yOf(FR.lo + (k + 1) * FR.step), y2 = yOf(FR.lo + k * FR.step), al = k >= FR.a && k <= FR.z ? .55 : .25;
+    if (y1 == null || y2 == null) return;
+    const wu = FR.up[k] / FR.max * wmax, wd = FR.dn[k] / FR.max * wmax;
+    ctx.fillStyle = `rgba(38,166,154,${al})`; ctx.fillRect(x0, y1, wu, Math.max(1, y2 - y1 - 1));
+    ctx.fillStyle = `rgba(239,83,80,${al})`; ctx.fillRect(x0 + wu, y1, wd, Math.max(1, y2 - y1 - 1));
+  });
+  [['POC', FR.poc, '#ffeb3b', []], ['VAH', FR.vah, '#90caf9', [5, 4]], ['VAL', FR.val, '#90caf9', [5, 4]]].forEach(([nm, p, col, dash]) => {
+    const y = yOf(p); if (y == null) return;
+    ctx.strokeStyle = col; ctx.setLineDash(dash); line({x: x0, y}, {x: W, y}); label(nm + ' ' + fmt(p), W - 6, y - 2, col, 'right');
+  });
+  ctx.setLineDash([]); label('VP: ' + FR.kind + (FR.noVol ? ' (no volume: time at price)' : ''), x0 + 4, yh - 4, '#b2b5be');
+}
+
 /* indicators dropdown */
 (function buildDropdown() {
   const rows = [
@@ -386,6 +447,10 @@ function rebuildPivots() {
     `<div class="sub">Anchor / reset <select id="vwPer">${opt}</select></div>` +
     `<label><input type="checkbox" id="vwB1" ${S.vwap.b1 ? 'checked' : ''}><i style="background:#43a047"></i>Band 1 (\u00b11\u03c3)</label>` +
     `<label><input type="checkbox" id="vwB2" ${S.vwap.b2 ? 'checked' : ''}><i style="background:#42a5f5"></i>Band 2 (\u00b12\u03c3)</label>` +
+    `<hr><div class="grp">Volume profile</div>` +
+    `<label><input type="checkbox" id="frOn" ${S.frvp.on ? 'checked' : ''}>Auto fixed range</label>` +
+    `<div class="sub">Range <select id="frMode">${[['auto','Auto'],['swing','Swing high-low'],['side','Sideways']].map(([v,l]) => `<option value="${v}" ${S.frvp.mode === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>` +
+    `<div class="sub">Swing strength <select id="frN">${[5,10,20].map(v => `<option ${S.frvp.n === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>` +
     `<hr><div class="grp">Pivot points</div>` +
     `<label><input type="checkbox" id="pvOn" ${S.pivot.on ? 'checked' : ''}><i style="background:#ffb300"></i>Pivot points</label>` +
     `<div class="sub">Type <select id="pvType">${pvTypeOpt}</select></div>` +
@@ -399,6 +464,7 @@ function rebuildPivots() {
   const pvChange = () => { S.pivot.on = $('#pvOn').checked; S.pivot.type = $('#pvType').value; S.pivot.per = $('#pvPer').value;
     rebuildPivots(); updateLegend(); savePrefs(); };
   ['#pvOn', '#pvType', '#pvPer'].forEach(s => $(s).addEventListener('change', pvChange));
+  ['#frOn', '#frMode', '#frN'].forEach(s => $(s).addEventListener('change', () => { S.frvp = {on: $('#frOn').checked, mode: $('#frMode').value, n: +$('#frN').value}; rebuildFrvp(); savePrefs(); }));
   $$('#indDd input[data-ind]').forEach(cb => cb.addEventListener('change', () => {
     const id = cb.dataset.ind; S.ind[id] = cb.checked;
     if (OVERLAYS[id]) setOverlay(id, cb.checked);
@@ -445,6 +511,7 @@ async function loadData(keepView) {
   Object.keys(live).forEach(refreshOverlay);
   rebuildVwap();
   rebuildPivots();
+  rebuildFrvp();
   rebuildSubs();
   if (n) { const l = S.bars[n - 1], p = S.bars[n - 2] || l, ch = l.close - p.close;
     $('#px').innerHTML = `<span style="color:${ch >= 0 ? UP : DN}">${fmt(l.close)}&nbsp; ${ch >= 0 ? '+' : ''}${fmt(ch)} (${(ch / p.close * 100).toFixed(2)}%)</span>`; }
@@ -629,6 +696,7 @@ function frame() {
   if (S.bars.length) {
     const pw = ts.width(), ph = pane0H();
     ctx.save(); ctx.beginPath(); ctx.rect(0, 0, pw, ph); ctx.clip();
+    drawFrvp(pw);
     S.drawings.forEach(d => render(d, d.id === S.selected, pw, ph));
     if (S.draft) render(S.draft, false, pw, ph);
     if (S.measure) render(S.measure, false, pw, ph);
