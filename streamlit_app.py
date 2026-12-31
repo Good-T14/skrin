@@ -19,7 +19,7 @@ import data
 import screener
 import screener_ui as sui
 
-BUILD = "2026-12-26.1"
+BUILD = "2026-12-28.1"
 HERE = Path(__file__).resolve().parent
 DB = os.environ.get("IHSG_DB", str(HERE / "ihsg.db"))
 DEMO = os.environ.get("IHSG_DEMO") == "1"
@@ -173,7 +173,7 @@ with st.sidebar:
 # ------------------------------------------------------------------- top bar
 top = st.columns([2.3, 4.2, 2.8, 1.1, 1.1], vertical_alignment="center")
 with top[0]:
-    st.segmented_control("View", ["Chart", "Screener"], key="view", label_visibility="collapsed")
+    st.segmented_control("View", ["Chart", "Screener", "Backtest"], key="view", label_visibility="collapsed")
 view = st.session_state.get("view") or "Chart"
 
 with top[4]:
@@ -194,6 +194,12 @@ with top[4]:
             "- *Pivot points*: stocks that recently closed above (or below) a Standard / Fibonacci / Woodie / "
             "Classic / Camarilla / DeMark pivot level, daily, weekly or monthly.\n"
             "- Open any result in the chart and step through the results with ◀ ▶.")
+
+# ---------------------------------------------------------------- backtest view
+if view == "Backtest":
+    import backtest
+    backtest.render(DB, names)
+    st.stop()
 
 # ---------------------------------------------------------------- screener view
 if view == "Screener":

@@ -14,14 +14,14 @@ import streamlit as st
 import data
 import screener as sc
 
-BUILD = "2026-12-26.1"
+BUILD = "2026-12-28.1"
 VALUE_OPTS = [0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]
 FILTER_KEYS = ["f_" + k for k in sc.FILTER_DEFAULTS]
 UI_DEFAULTS = {"scr_mode": "Screener", "preset_pill": None, "scr_view": "Overview", "scr_search": "",
                "scr_sort": "Value traded", "scr_asc": False,
                "vd_pill": None, "vd_search": "", "vd_sort": "Most stretched", **sc.VD_DEFAULTS, **sc.VH_DEFAULTS,
                "ab_pill": None, "ab_search": "", "ab_sort": "Most recent", **sc.AB_DEFAULTS,
-               "vp_per": "Q", "vp_ref": "previous", "vp_cond": "above_vah", "vp_days": 5, "vp_tol": 2.0, "pv_pill": None, "pv_search": "", "pv_sort": "Best match", **sc.PV_DEFAULTS}
+               "vp_per": "Q", "vp_ref": "previous", "vp_cond": "above_vah", "vp_days": 5, "vp_tol": 2.0, "sw_sup": ["d20", "d60", "pw", "pm"], "sw_days": 3, "sw_wick": 40, "sw_rvol": 1.0, "pv_pill": None, "pv_search": "", "pv_sort": "Best match", **sc.PV_DEFAULTS}
 KEEP_KEYS = FILTER_KEYS + list(UI_DEFAULTS) + ["scan_scope", "scan_codes", "preset"]
 N = st.column_config.NumberColumn
 
@@ -235,9 +235,9 @@ def _ensure(db, demo, universe):
 
 
 def _status_row(db, demo, universe, info):
-    c0, c1, c2, c3 = st.columns([7.6, 2.8, 1.3, 1.3], vertical_alignment="center")
+    c0, c1, c2, c3 = st.columns([8.6, 2.0, 1.2, 1.2], vertical_alignment="center")
     with c0:
-        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption", "Pivot points", "Volume profile"], key="scr_mode",
+        st.segmented_control("Mode", ["Screener", "VWAP deviation", "Absorption", "Pivot points", "Volume profile", "Support sweep"], key="scr_mode",
                              label_visibility="collapsed")
     age_h = (time.time() - info["at"]) / 3600 if info["at"] else 999
     c1.caption(f"**{info['n']:,} stocks** · latest prices **{info['last']}** · calculated {_ago(info['at'])}"
@@ -810,6 +810,36 @@ def _volume_profile(snap):
         _results_block(res, show, cfg, None, "vp_table")
 
 
+def _sweep(snap):
+    s = st.session_state
+    left, right = st.columns([1, 2.9], gap="medium")
+    with left:
+        st.markdown("**Support sweep (long)**")
+        st.pills("Support", list(sc.SUPPORTS), selection_mode="multi", key="sw_sup", format_func=sc.SUPPORTS.get)
+        st.slider("Sweep within the last N days", 1, 5, key="sw_days")
+        st.slider("Lower wick at least (% of bar range)", 0, 80, step=5, key="sw_wick")
+        st.slider("Volume at least (x 20-day average)", 0.0, 4.0, step=0.1, key="sw_rvol")
+        st.select_slider("Min. traded value (Rp bn / day)", VALUE_OPTS, key="f_min_value_bn")
+        st.number_input("Min. price (Rp)", min_value=0, step=10, key="f_min_price")
+    with right:
+        st.caption("Price traded below support, closed back above it, and is still above.")
+        base = snap[sc.apply_filters(snap, {k: s["f_" + k] for k in ("min_value_bn", "min_price", "active_days")})[0]]
+        mask, info = sc.apply_sweep(base, s["sw_sup"] or list(sc.SUPPORTS), s["sw_days"], s["sw_wick"] / 100, s["sw_rvol"])
+        inf = info[mask].sort_values(["ago", "n", "rvol"], ascending=[True, False, False])
+        res = base.loc[inf.index]
+        st.caption(f"{len(res)} of {len(base)} liquid stocks")
+        if res.empty:
+            st.info("No matches. Try a longer window or a smaller wick.")
+            return
+        show = pd.DataFrame({"Symbol": res["symbol"].str.replace(".JK", "", regex=False), "Name": res["name"],
+                             "Close": res["close"], "Support swept": inf["names"], "Level": inf["level"],
+                             "Days ago": inf["ago"], "Depth %": inf["depth"], "Wick %": inf["wick"], "RVOL": inf["rvol"],
+                             "RSI": res["rsi"], "Value Rp bn/d": res["value20_bn"]}).reset_index(drop=True)
+        cfg = {k: N(format="%.0f") for k in ("Close", "Level", "Days ago", "Wick %", "RSI")}
+        cfg.update({k: N(format="%.1f") for k in ("Depth %", "RVOL", "Value Rp bn/d")})
+        _results_block(res, show, cfg, None, "sw_table")
+
+
 # -------------------------------------------------------------------- page
 def render(db, demo, names):
     universe = list(names.keys())
@@ -825,6 +855,8 @@ def render(db, demo, names):
         _absorption(snap)
     elif mode == "Volume profile":
         _volume_profile(snap)
+    elif mode == "Support sweep":
+        _sweep(snap)
     elif mode == "Pivot points":
         _pivot(snap)
     else:

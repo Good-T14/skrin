@@ -16,8 +16,8 @@ import data
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # bulk scans would otherwise flood the logs
 
 PERIODS = {"Q": "Quarterly", "Y": "Yearly", "M": "Monthly", "W": "Weekly"}
-SNAP_VERSION = 6   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
-BUILD = "2026-12-26.1"
+SNAP_VERSION = 7   # bump when snapshot columns change (old snapshots are rebuilt from stored prices)
+BUILD = "2026-12-28.1"
 MIN_BARS = 30
 OHLC = ["Open", "High", "Low", "Close", "AdjClose", "Volume"]
 
@@ -295,6 +295,17 @@ def compute_row(d):
     r.update(_pivot_columns(d))
     for i in range(52):
         r[f"cl_b{i}"] = at(c, i)
+    supports = {"d20": l.shift(1).rolling(20).min(), "d60": l.shift(1).rolling(60).min()}
+    for tag, P in (("pw", "W"), ("pm", "M")):              # previous week / month low
+        ks = pd.Series(_period_key(d.index, P), index=d.index)
+        supports[tag] = ks.map(l.groupby(ks).min().shift(1))
+    wick = (np.minimum(d["open"], c) - l) / (h - l).replace(0, np.nan)
+    for i in range(5):
+        r[f"wick_b{i}"], r[f"lo_b{i}"] = at(wick, i), at(l, i)
+    for tag, level in supports.items():                    # swept = traded below support, closed back above
+        hit = level.where((l < level) & (c > level))
+        for i in range(5):
+            r[f"sw_{tag}_b{i}"] = at(hit, i)
     for P in ("Q", "M"):                                   # volume profile: current and previous period
         key = _period_key(d.index, P)
         for pre, k in (("vp", key[-1]), ("pvp", key[-1] - 1)):
@@ -564,6 +575,29 @@ def apply_vp(df, P, ref, cond, days=5, tol=2.0):
     for i in range(days):
         hit |= ((df[f"cl_b{i}"] - level) * sign > 0) & ((df[f"cl_b{i + 1}"] - level) * sign <= 0)
     return hit & ((c - level) * sign > 0)
+
+
+SUPPORTS = {"d20": "20-day low", "d60": "60-day low", "pw": "Previous week low", "pm": "Previous month low"}
+
+
+def apply_sweep(df, supports, days=3, wick_min=0.4, rvol_min=1.0):
+    """Long (bullish) sweep: a recent bar pierced support, closed back above it with a long lower wick,
+    and price is still above that level. The most recent qualifying bar wins."""
+    rows = []
+    for _, r in df.iterrows():
+        found = None
+        for i in range(days):
+            if not (r[f"wick_b{i}"] >= wick_min and r[f"arv_b{i}"] >= rvol_min):
+                continue
+            hits = [(s, r[f"sw_{s}_b{i}"]) for s in supports if r["close"] > r[f"sw_{s}_b{i}"]]
+            if hits:
+                level = min(v for _, v in hits)
+                found = dict(ago=i, names=", ".join(SUPPORTS[s] for s, _ in hits), level=level, n=len(hits),
+                             depth=(level - r[f"lo_b{i}"]) / level * 100, wick=r[f"wick_b{i}"] * 100, rvol=r[f"arv_b{i}"])
+                break
+        rows.append(found or {})
+    info = pd.DataFrame(rows, index=df.index, columns=["ago", "names", "level", "n", "depth", "wick", "rvol"])
+    return info["ago"].notna(), info
 
 
 def apply_vwap_dev(df, c):
