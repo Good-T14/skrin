@@ -106,7 +106,7 @@ def render(db, names):
         min_bn = a.number_input("Min. traded value (Rp bn / day)", 0.0, 100.0, 1.0)
         rvol = a.number_input("Min. relative volume", 0.0, 10.0, 1.5)
         rsi_max = a.slider("Max RSI", 20, 100, 100)
-        sma = a.selectbox("Price above SMA", [0, 50, 200], format_func=lambda x: x or "Off")
+        sma = a.selectbox("Price above SMA", [0, 50, 200], format_func=lambda x: str(x) if x else "Off")
         support = b.selectbox("Sweep support", list(sc.SUPPORTS), format_func=sc.SUPPORTS.get)
         wick = b.slider("Sweep wick %", 0, 80, 40)
         vwap_per = b.selectbox("VWAP period", ["Q", "Y"], format_func=sc.PERIODS.get)

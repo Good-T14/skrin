@@ -198,6 +198,7 @@ with top[4]:
 # ---------------------------------------------------------------- backtest view
 if view == "Backtest":
     import backtest
+    importlib.reload(backtest)      # a git push does not restart Python
     backtest.render(DB, names)
     st.stop()
 
